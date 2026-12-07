@@ -1,5 +1,7 @@
 # qqoffice-expand-migration - Requirements Document
 
+> 这是 v1.3.5（2026-08-31）的迁移记录，当前行为见 [README](./README.md)。
+
 将 rg2 插件的 QQ 官方机器人能力（禁言、卡片消息、按钮回调）从自实现 botpy 裸调切换为挂载 astrbot_plugin_qqoffice_expand 中台插件；官机平台未安装中台时仅回复安装提示、不启用功能；OneBot 平台零影响。
 
 ## Core Features

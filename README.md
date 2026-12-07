@@ -3,7 +3,7 @@
 基于 AstrBot 官方插件规范开发的群聊轮盘赌游戏插件，采用现代化代码架构，提供刺激的左轮手枪对决体验。
 
 [![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-blue.svg)](https://docs.astrbot.app/)
-[![Version](https://img.shields.io/badge/version-1.3.5-green.svg)](https://github.com/piexian/astrbot_plugin_rg2)
+[![Version](https://img.shields.io/badge/version-1.4.0-green.svg)](https://github.com/piexian/astrbot_plugin_rg2)
 [![Python](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/)
 
 ## ✨ 核心特性
@@ -13,21 +13,20 @@
 - **⚡ 指令优化**：使用指令组结构，逻辑清晰
 - **⚙️ 规则自定义**：支持自定义弹膛数、固定装弹、禁止满膛等进阶规则
 - **🎲 随机机制**：随机装填、随机走火、随机惩罚
-- **⏰ 超时机制**：自动结束闲置游戏（300秒超时）
+- **⏰ 超时机制**：装填或开枪后，默认 120 秒无人开枪就结束游戏。
 - **📊 状态管理**：高效的并发游戏状态管理
 
 ## 📋 更新日志
 
-想了解最新版本更新内容？请查看 [CHANGELOG.md](./CHANGELOG.md) 文件获取详细的版本历史、功能改进和Bug修复记录。
+当前分支为 **1.4.0（未发布）**。完整版本记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 🚀 快速开始
 
 ### 安装要求
 - AstrBot v4.30.0+
 - Python 3.12+
-- 支持平台：NapCat（OneBot v11 协议）、QQ 官方机器人（qq_official / qq_official_webhook，支持卡片按钮交互，禁言需机器人为群管理员）
-- QQ 官机平台需安装 [astrbot_plugin_qqoffice_expand](https://github.com/piexian/astrbot_plugin_qqoffice_expand)，且要求其支持 SDK v1 公开接口（即提供 `get_service(api_version=1)`）；本插件通过 AstrBot 原生注册表（`Context.get_registered_star`）发现并绑定其公开服务，不使用旧版内部发送接口
-- 旧版提供者没有公开接口时提示升级；依赖成功加载后通过本体钩子自动补绑，无需反复重载消费者
+- NapCat（OneBot v11）：使用文字指令，无需安装 QQ 扩展。
+- QQ 官方机器人（`qq_official` / `qq_official_webhook`）：仅支持 QQ 群聊。请安装并启用支持 SDK v1 的 [astrbot_plugin_qqoffice_expand](https://github.com/piexian/astrbot_plugin_qqoffice_expand)。要禁言成员，机器人须为群管理员并有群成员禁言接口权限。
 
 ### 安装插件
 
@@ -71,17 +70,11 @@
 
 **注意**：`[指令前缀]`默认为`/`，可在AstrBot配置中修改。`状态`和`帮助`指令放入了`左轮`指令组，避免与其他插件冲突。如果输入`[指令前缀]左轮`会显示指令组的树形结构。
 
-#### 用户指令
-```bash
-# 参与游戏，扣动扳机
-[指令前缀]开枪
+#### QQ 群按钮
 
-# 查看当前游戏状态
-[指令前缀]左轮 状态
+`qq_card_enabled` 默认开启。发送 `/左轮 状态`，空闲时可点「开始游戏」，对局中可点「开枪」或「状态」。每次有效点击都会回复一张新面板。同一回合重复点「开枪」只推进一次。
 
-# 显示帮助信息
-[指令前缀]左轮 帮助
-```
+每行按钮的有效期由 `timeout_seconds` 决定，默认 120 秒。升级前的旧面板、上一局的面板或已过期的按钮，请用 `/左轮 状态` 换新。插件不自动撤回旧面板；发送结果不明时也不会补发文字。关闭按钮后请使用文字指令，旧按钮不能开始游戏或开枪。
 
 ## 🎮 游戏功能
 
@@ -102,18 +95,14 @@
 
 **提示**：AI功能需要在AstrBot中启用AI对话功能才能使用。
 
-### 用户功能
-- **射击**：`[指令前缀]开枪` - 扣动扳机参与游戏
-- **状态查询**：`[指令前缀]左轮 状态` - 查看当前游戏状态（剩余子弹、当前弹膛）
-- **帮助**：`[指令前缀]左轮 帮助` - 显示完整的使用说明和游戏规则
-
 ## ⚙️ 配置说明
 
 插件支持可视化配置，可在 AstrBot 管理面板调整：
 
 | 配置项 | 说明 | 默认值 | 建议范围 |
 |--------|------|--------|----------|
-| `timeout_seconds` | 游戏超时时间（秒） | 300 | 60-600 |
+| `timeout_seconds` | 游戏闲置超时及 QQ 群按钮有效期（秒） | 120 | 60–300 |
+| `qq_card_enabled` | 在 QQ 群启用原生游戏按钮 | true | true/false |
 | `misfire_probability` | 随机走火概率（0.0-1.0） | 0.003 | 0-0.01 |
 | `min_ban_seconds` | 最小禁言时长（秒） | 60 | 30-120 |
 | `max_ban_seconds` | 最大禁言时长（秒） | 300 | 120-600 |
@@ -125,7 +114,7 @@
 | `misfire_enabled_by_default` | 新群默认开启走火 | false | true/false |
 | `ai_trigger_delay` | AI工具触发延迟（秒） | 2 | 任意正整数 |
 
-> ⚠️ **重要提示**：修改AI工具相关配置（如 `ai_trigger_delay`）后，需要重载插件才能生效。其他配置（如超时时间、走火概率等）会实时生效。
+超时、走火概率和 AI 触发延迟在插件加载时读取，修改后请重载插件。
 
 ## SDK v1 公开接口（状态查询）
 
@@ -164,16 +153,15 @@ else:
 
 - `ready` 只表示本插件自身初始化完成；缺少 QQ 官机中台只影响官机功能，不影响其他平台的游戏规则，也不会使 `ready` 变为 `false`。
 - 插件重载后旧服务对象永久失效（`wait_ready` 抛 `RuntimeError`，code=`service_closed`），新服务 `instance_id` 不同。
-- `dependencies.qqoffice` 按当前注册表报告 `activated`、`has_instance`、`api_supported`、`version` 和提供者 `ready`；`available` 仅在已绑定且就绪时为真。`state` 区分 `bound`、`unbound`、`unready`、`missing`、`disabled`、`no_instance`、`unsupported_api`、`unsupported_version` 等情况；查询不会绑定订阅、刷新平台或发请求。
-- 反过来，本插件依赖 qqoffice_expand 的 SDK v1 公开门面（`for_event`/`instance` 绑定视图）完成官机发送、禁言与撤回；提供者未提供该接口时明确提示升级，不回退旧接口。
-- 卡片发送结果不明时停止自动补发与撤回旧卡片；仅错误明确标记 `phase=not_sent/rejected` 时降级为文本。可关闭 `qq_card_enabled` 直接使用文本。
+- `dependencies.qqoffice.available` 仅在绑定了当前注册表中的服务且服务就绪时为真。查询 `state` 可区分 `missing`、`disabled`、`unready`、`unbound` 等原因，不会触发绑定或网络请求。
+- QQ 群面板和点击回复由 AstrBot 原生事件发送。禁言通过扩展的 `for_event(event)` 绑定原生群事件的来源，延迟通知通过 `instance(platform_id)` 保留原机器人身份。
 
 ## 🎯 游戏规则
 
 1. **弹膛设置**：6个弹膛，随机装填实弹
 2. **射击机制**：轮流扣动扳机，空弹继续，实弹禁言
 3. **惩罚机制**：中弹后随机禁言60-300秒
-4. **超时机制**：装填后300秒内无操作自动结束
+4. **超时机制**：装填或开枪后计时，超过 `timeout_seconds` 无人开枪则结束本局。
 5. **随机走火**：群聊消息有0.3%概率触发走火（如开启）
 6. **数据持久化**：走火配置自动保存，重启后保留
 
@@ -266,6 +254,7 @@ AI：🎯 用户名称 挑战命运！
 
 详细的版本更新日志请查看 [CHANGELOG.md](./CHANGELOG.md) 文件。
 
+- **v1.4.0**（未发布）- QQ 群改用 AstrBot 原生按钮，旧面板不再自动撤回。
 - **v1.3.5** (2026-08-31) - QQ 官机能力切换至 qqoffice_expand 中台，新卡片自动撤回旧卡片；官机未安装中台时仅提示安装
 - **v1.3.0** (2026-08-16) - QQ 官方机器人平台支持：卡片按钮交互、官方接口禁言、openid 字符串化
 - **v1.2.7** (2026-05-01) - 自定义文本修复：状态标题支持配置，优化禁言角色检查
@@ -283,7 +272,7 @@ AI：🎯 用户名称 挑战命运！
 3. **禁言功能**：确保机器人有群管理权限，否则禁言会失败
 4. **AI支持**：需要在AstrBot中启用AI对话功能才能使用自然语言交互
 5. **游戏状态**：同一时间一个群只能进行一个游戏
-6. **超时机制**：游戏装填后300秒内无人操作会自动结束
+6. **超时机制**：游戏闲置超时默认为 120 秒，可用 `timeout_seconds` 调整。
 7. **数据持久化**：走火配置会自动保存，重启插件后保留设置
 8. **管理员免疫**：群主和管理员中弹后不会被禁言（显示免疫提示）
 9. **QQ 官机依赖**：需要支持 SDK v1 的 qqoffice_expand；不可用时按具体原因提示，其他平台不受影响。
@@ -291,7 +280,7 @@ AI：🎯 用户名称 挑战命运！
 ## 🐛 故障排除
 
 **游戏无法开始？**
-- 检查是否有管理员权限
+- 普通成员可用 `/装填` 随机开局，只有指定子弹数才需要管理员权限。
 - 确认在群聊中使用
 - 查看是否有进行中的游戏
 
@@ -310,19 +299,19 @@ AI：🎯 用户名称 挑战命运！
 - 安装 astrbot_plugin_qqoffice_expand 插件（需支持 SDK v1 `get_service` 公开接口）
 - `unsupported_api` / `unsupported_version`：升级不兼容的依赖插件。
 - `missing`：注册表无记录，检查安装和加载日志；`disabled`：先启用；`unready`：等待提供者就绪；`bound`：已接入。
-- SDK 迁移本身不要求重载平台。只有现有 WS 会话缺少事件 intents 时，才需按 QQ 扩展日志与文档处理。
 
 ## 测试说明
 
-仓库自带离线回归测试（不连接真实 AstrBot/QQ，替身模拟真实公开门面与绑定视图形状）：
+安装 AstrBot、PyYAML、pytest 和 pytest-asyncio 后，在仓库根目录运行：
 
 ```bash
-python -m pytest tests -q -o asyncio_mode=auto
+ASTRBOT_ROOT="$(mktemp -d)" python -m pytest -q --asyncio-mode=auto tests/
 ```
 
-覆盖：SDK v1 门面契约（版本协商/wait_ready/关闭）、发现层（缺失/禁用/无实例/不支持接口）、加载顺序与卸载重载幂等、按钮与普通消息来源绑定、多实例身份隔离、卡片撤回同身份隔离、禁言降级提示等。
+基础回归覆盖文字与按钮、并发点击、依赖重载和超时通知。将 `astrbot_plugin_qqoffice_expand` 源码放在本仓库同级目录，或用 `QQOFFICE_SOURCE` 指定其目录，即可同时运行真实扩展契约和宿主回归；缺少扩展源码时跳过这两组测试。
 
-同级存在 QQ 扩展仓库或设置 `QQOFFICE_SOURCE` 时，额外运行真实双方插件的契约测试（HTTP 使用内存替身）；否则明确跳过该文件。离线通过不等于 Windows 运行验证，实际加载与手测由用户执行。
+把命令末尾的 `tests/` 换成 `tests/test_qq_host.py`，即可单独验证 WS 和 Webhook：两个临时宿主分别处理群指令、渲染按钮、应答点击，并通过真实扩展请求禁言。QQ HTTP 使用本地替身，不需要 QQ 凭据或公网连接。CI 使用 AstrBot 4.30.0、4.30.3 和[固定的扩展提交](https://github.com/piexian/astrbot_plugin_qqoffice_expand/tree/829edce4597ae692d6125897d7ca33c96df80e33)。
+
 ## 📞 支持
 
 如有问题请访问 [GitHub仓库](https://github.com/piexian/astrbot_plugin_rg2/issues) 提交issue。

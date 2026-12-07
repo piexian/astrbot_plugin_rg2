@@ -1,5 +1,7 @@
 # qqoffice-expand-migration - Design Document
 
+> 这是 v1.3.5（2026-08-31）的迁移记录，当前行为见 [README](./README.md)。
+
 ## Overview
 
 官机能力从自实现 botpy 裸调切换为挂载 `astrbot_plugin_qqoffice_expand` 中台 svc。职责切分：rg2 只保留平台判断与游戏业务数据（按钮协议、键盘布局、Shim），官方 API 调用、事件订阅、intents、ack、频控、被动窗口全部委托 svc。svc 未绑定 = 官机功能停用 + 安装提示；OneBot 路径不触碰。

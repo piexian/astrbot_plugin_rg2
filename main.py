@@ -10,7 +10,7 @@ import yaml
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
-from astrbot.api.star import Context, Star, StarTools, register
+from astrbot.api.star import Context, Star, StarTools
 
 from .core.qq_official import (
     GameGroup,
@@ -21,14 +21,7 @@ from .core.qq_official import (
 from .public_api import RevolverGameService, ServiceAPIVersionError
 from .text_manager import TextManager
 
-# 插件元数据（仅 register 装饰器使用，真实版本号从 metadata.yaml 读取）
-PLUGIN_NAME = "astrbot_plugin_rg2"
-PLUGIN_AUTHOR = "piexian"
-PLUGIN_DESCRIPTION = (
-    "一个刺激的群聊轮盘赌游戏插件，支持管理员装填子弹、用户开枪对决、随机走火等功能"
-)
-PLUGIN_REPO = "https://github.com/piexian/astrbot_plugin_rg2"
-_FALLBACK_VERSION = "1.3.5"
+_FALLBACK_VERSION = "1.4.0"
 
 QQOFFICE_PLUGIN = "astrbot_plugin_qqoffice_expand"
 INSTALL_HINT = (
@@ -37,13 +30,6 @@ INSTALL_HINT = (
 )
 
 
-@register(
-    PLUGIN_NAME,
-    PLUGIN_AUTHOR,
-    PLUGIN_DESCRIPTION,
-    _FALLBACK_VERSION,
-    PLUGIN_REPO,
-)
 class RevolverGunPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         """初始化左轮手枪插件
@@ -141,16 +127,7 @@ class RevolverGunPlugin(Star):
         try:
             from .tools.revolver_game_tool import RevolverGameTool
 
-            # 初始化统一工具并传递插件实例
-            revolver_tool = RevolverGameTool(plugin_instance=self)
-
-            # >= v4.5.1 使用新的注册方式
-            if hasattr(self.context, "add_llm_tools"):
-                self.context.add_llm_tools(revolver_tool)
-            else:
-                # < v4.5.1 兼容旧版本
-                tool_mgr = self.context.provider_manager.llm_tools
-                tool_mgr.func_list.append(revolver_tool)
+            self.context.add_llm_tools(RevolverGameTool(plugin_instance=self))
 
             logger.info("左轮手枪统一触发器工具注册成功")
         except Exception as e:

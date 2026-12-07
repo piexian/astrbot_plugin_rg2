@@ -1,5 +1,7 @@
 # qqoffice-expand-migration - Task List
 
+> 这是 v1.3.5（2026-08-31）的迁移记录，当前行为见 [README](./README.md)。
+
 ## Implementation Tasks
 
 - [x] 1. **core/qq_official.py 瘦身**
