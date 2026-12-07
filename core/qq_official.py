@@ -1,149 +1,186 @@
-"""QQ 官方机器人平台支持：平台判断、按钮协议/键盘构造、回调事件替身。"""
+"""游戏会话来源与 QQ 官机原生按钮。"""
 
-from __future__ import annotations
+from dataclasses import dataclass
 
-from types import SimpleNamespace
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import ActionRow, Button
+from astrbot.api.platform import MessageType
+from botpy.errors import ForbiddenError, ServerError
 
-# 按 AstrBot 平台类型判断 QQ 官机（websocket 与 webhook 两种接入）
-try:
-    from astrbot.core.star.filter.platform_adapter_type import (
-        ADAPTER_NAME_2_TYPE,
-        PlatformAdapterType,
-    )
-
-    _QQ_OFFICIAL_TYPES = (
-        PlatformAdapterType.QQOFFICIAL,
-        PlatformAdapterType.QQOFFICIAL_WEBHOOK,
-    )
-except ImportError:  # 兼容旧版本 AstrBot
-    ADAPTER_NAME_2_TYPE = None
-    _QQ_OFFICIAL_TYPES = ()
-
-_QQ_OFFICIAL_NAMES = ("qq_official", "qq_official_webhook")
-
-QQ_INTERACTION_PREFIX = "rg2:"
-_QQ_ACTIONS = ("shoot", "status", "load")
+# botpy 只保留错误文案，V2 则保留 QQ 的业务错误码。
+_PANEL_REJECTIONS = {
+    304036: "没有 markdown 模板的权限",
+    304037: "没有发消息按钮组件的权限",
+    304038: "消息按钮组件不存在",
+    304039: "消息按钮组件解析错误",
+    304040: "消息按钮组件消息内容错误",
+    305007: "键盘样式参数错误",
+    40034011: "无效的markdown内容",
+    40034029: "内联键盘行/列超限",
+    40034124: "markdown消息参数错误",
+    40034127: "无markdown模板权限",
+}
 
 
-def is_qq_official_event(event) -> bool:
-    """按 AstrBot 平台类型判断事件是否来自 QQ 官方机器人平台。
+@dataclass(frozen=True)
+class GameGroup:
+    group_id: str
+    platform_id: str = ""
+    appid: str = ""
+    sandbox: bool = False
 
-    中台扩展事件（QQOfficeEvent，如按钮回调）不携带平台名：视为官机
-    事件，其来源身份由提供者 for_event 核验，不在此处判断。
-    """
-    getter = getattr(event, "get_platform_name", None)
-    if getter is None:
-        return hasattr(event, "source") or hasattr(event, "is_interaction")
-    name = getter()
-    if ADAPTER_NAME_2_TYPE is not None:
-        return ADAPTER_NAME_2_TYPE.get(name) in _QQ_OFFICIAL_TYPES
-    return name in _QQ_OFFICIAL_NAMES
-
-
-def _make_button(btn_id: str, label: str, visited: str, style: int, data: str) -> dict:
-    """构造单个回调按钮（点击触发 INTERACTION_CREATE）。"""
-    return {
-        "id": btn_id,
-        "render_data": {"label": label, "visited_label": visited, "style": style},
-        "action": {
-            "type": 1,  # 回调按钮，触发 INTERACTION_CREATE
-            "permission": {"type": 2},  # 所有人可点
-            "data": data,
-            "unsupport_tips": "当前客户端不支持按钮，请使用文字指令",
-        },
-    }
-
-
-def build_game_keyboard(group_openid: str) -> dict:
-    """构造游戏操作键盘：开枪 / 状态两个回调按钮。"""
-    return {
-        "content": {
-            "rows": [
-                {
-                    "buttons": [
-                        _make_button(
-                            "rg2_shoot",
-                            "🔫 开枪",
-                            "💥 已开枪",
-                            1,
-                            f"{QQ_INTERACTION_PREFIX}shoot:{group_openid}",
-                        ),
-                        _make_button(
-                            "rg2_status",
-                            "📊 状态",
-                            "📊 状态",
-                            0,
-                            f"{QQ_INTERACTION_PREFIX}status:{group_openid}",
-                        ),
-                    ]
-                }
-            ]
+    def panel_data(self, round_id: str) -> dict:
+        return {
+            "group_id": self.group_id,
+            "platform_id": self.platform_id,
+            "appid": self.appid,
+            "sandbox": self.sandbox,
+            "round_id": round_id,
         }
-    }
 
 
-def build_start_keyboard(group_openid: str) -> dict:
-    """构造快速开始键盘：开始游戏（随机装填）按钮。"""
-    return {
-        "content": {
-            "rows": [
-                {
-                    "buttons": [
-                        _make_button(
-                            "rg2_load",
-                            "🎮 开始游戏",
-                            "🎮 已开始",
-                            1,
-                            f"{QQ_INTERACTION_PREFIX}load:{group_openid}",
-                        )
-                    ]
-                }
-            ]
-        }
-    }
+def uses_qqoffice(event: AstrMessageEvent) -> bool:
+    return event.get_platform_name() in ("qq_official", "qq_official_webhook")
 
 
-def parse_interaction(button_data: str | None) -> tuple[str, str] | None:
-    """解析按钮回调数据 'rg2:<action>:<group_openid>'。"""
-    if not button_data or not button_data.startswith(QQ_INTERACTION_PREFIX):
-        return None
-    parts = button_data.split(":", 2)
-    if len(parts) != 3 or parts[1] not in _QQ_ACTIONS or not parts[2]:
-        return None
-    return parts[1], parts[2]
+def is_qq_v2(event: AstrMessageEvent) -> bool:
+    return event.get_platform_name() in ("qq_official_v2", "qq_official_v2_webhook")
 
 
-class QQInteractionShim:
-    """按钮回调场景的最小 event 替身，供游戏逻辑复用身份信息。
-
-    发送/禁言/撤回不经 shim：发送类调用必须使用处理函数从原始
-    QQOfficeEvent 经 ``svc.for_event`` 绑定的视图（shim.qq_view 只读携带，
-    不构造任何发送能力）。
-    """
-
-    def __init__(
-        self,
-        bot,
-        group_openid: str,
-        member_openid: str,
-        platform_name: str = "qq_official",
-        qq_view=None,
-    ):
-        self.bot = bot
-        self.message_obj = SimpleNamespace(group_id=group_openid)
-        self.unified_msg_origin = f"{platform_name}:GroupMessage:{group_openid}"
-        self._member_openid = member_openid
-        self._platform_name = platform_name
-        self.qq_view = qq_view
-
-    def get_sender_id(self) -> str:
-        return self._member_openid
-
-    def get_sender_name(self) -> str:
-        return "玩家"  # 回调事件不带昵称
-
-    def is_admin(self) -> bool:
+def supports_game_buttons(event: AstrMessageEvent) -> bool:
+    platform = event.get_platform_name()
+    if platform not in ("qq_official", "qq_official_v2"):
         return False
+    client = getattr(event, "bot", None)
+    source = (
+        getattr(client, "identity", None) if platform == "qq_official_v2" else client
+    )
+    intents = getattr(source, "intents", None)
+    return type(intents) is not int or bool(intents & (1 << 26))
 
-    def get_platform_name(self) -> str:
-        return self._platform_name
+
+class GameButtonFilter(filter.CustomFilter):
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        return supports_game_buttons(event)
+
+
+def v2_event_data(event: AstrMessageEvent) -> dict:
+    raw = event.message_obj.raw_message
+    data = raw.get("d") if isinstance(raw, dict) else None
+    return data if isinstance(data, dict) else {}
+
+
+def is_qq_group(event: AstrMessageEvent) -> bool:
+    group_id = event.get_group_id()
+    if not group_id or event.get_message_type() != MessageType.GROUP_MESSAGE:
+        return False
+    raw = event.message_obj.raw_message
+    if is_qq_v2(event):
+        route = getattr(event, "route", None)
+        data = v2_event_data(event)
+        if (
+            getattr(route, "scene", None) != "group"
+            or route.target != group_id
+            or data.get("group_openid") != group_id
+        ):
+            return False
+        kind = raw.get("t")
+        if kind == "INTERACTION_CREATE" and data.get("scene") == "group":
+            member = data.get("group_member_openid")
+        elif kind in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
+            author = data.get("author")
+            member = author.get("member_openid") if isinstance(author, dict) else None
+        else:
+            return False
+        return bool(
+            member
+            and member == event.get_sender_id()
+            and getattr(route, "user", None) in (None, member)
+        )
+    return (
+        uses_qqoffice(event)
+        and group_id == getattr(raw, "group_openid", None)
+        and getattr(raw, "scene", "group") == "group"
+    )
+
+
+def bound_v2_group(event: AstrMessageEvent, adapter) -> GameGroup | None:
+    """核对事件客户端与当前平台实例的代次，再取原群和机器人身份。"""
+    if adapter is None or not is_qq_group(event):
+        return None
+    try:
+        event.bot.check()
+        identity = event.bot.identity
+        robot = identity.robot
+        if (
+            adapter.meta().name != event.get_platform_name()
+            or identity.platform_id != event.get_platform_id()
+            or not identity.generation
+            or event.qq is not event.bot.qq
+            or identity != adapter.get_client().identity
+            or robot != event.route.robot
+            or v2_event_data(event).get("application_id", robot.appid) != robot.appid
+        ):
+            return None
+        return GameGroup(
+            event.route.target,
+            identity.platform_id,
+            robot.appid,
+            robot.environment == "sandbox",
+        )
+    except (RuntimeError, AttributeError) as exc:
+        logger.warning(f"无法绑定 QQ V2 群事件: {exc}")
+        return None
+
+
+def panel_rejected(event: AstrMessageEvent, exc: Exception) -> bool:
+    """只有适配器明确未发送按钮或 QQ 明确拒绝时才改发文本。"""
+    if is_qq_v2(event):
+        phase = getattr(exc, "phase", None)
+        if phase not in ("not_sent", "rejected"):
+            return False
+        http_status = getattr(exc, "http_status", None)
+        if http_status is not None and (http_status == 408 or http_status >= 500):
+            return False
+        code = getattr(exc, "code", None)
+        if phase == "not_sent":
+            return code in ("unsupported", "invalid_message")
+        return code == "qq_api_error" and (
+            http_status == 403
+            or getattr(exc, "business_code", None) in _PANEL_REJECTIONS
+        )
+    if isinstance(exc, ForbiddenError):
+        return True
+    if isinstance(exc, ValueError):
+        return str(exc).startswith(
+            ("QQ inline keyboard", "Unsupported QQ inline keyboard button action.")
+        )
+    if isinstance(exc, ServerError):
+        message = str(exc).strip().lower()
+        return (
+            message == "不允许发送原生 markdown"
+            or message in _PANEL_REJECTIONS.values()
+        )
+    return False
+
+
+def build_panel_row(data: dict, turn: int | None, timeout: float) -> ActionRow:
+    if turn is None:
+        buttons = [
+            Button(
+                id="rg2:load", label="开始游戏", action=Button.CallbackAction(data=data)
+            )
+        ]
+    else:
+        buttons = [
+            Button(
+                id="rg2:shoot",
+                label="开枪",
+                action=Button.CallbackAction(data={**data, "turn": turn}),
+            ),
+            Button(
+                id="rg2:status", label="状态", action=Button.CallbackAction(data=data)
+            ),
+        ]
+    return ActionRow(buttons=buttons, action_timeout=timeout)

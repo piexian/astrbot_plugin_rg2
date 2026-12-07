@@ -1,4 +1,7 @@
+import asyncio
 import json
+from dataclasses import replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -6,7 +9,7 @@ import pytest
 
 from astrbot_plugin_rg2.main import RevolverGunPlugin
 
-from tests.qqoffice_fake import FakeQQOfficeService
+from tests.qqoffice_fake import FakeQQOfficeService, native_event
 
 
 def make_plugin(tmp_path, monkeypatch):
@@ -38,20 +41,11 @@ def make_bound_plugin(tmp_path, monkeypatch, appid="APP-1", platform_id="qq_offi
 def make_event(
     platform="aiocqhttp", group_id="123", sender="456", role="member", svc=None
 ):
-    event = SimpleNamespace()
-    event.message_obj = SimpleNamespace(group_id=group_id)
-    event.unified_msg_origin = f"{platform}:GroupMessage:{group_id}"
-    event.get_sender_id = lambda: sender
-    event.get_sender_name = lambda: "测试员"
-    event.is_admin = lambda: False
-    event.get_platform_name = lambda: platform
-    event.get_platform_id = lambda: platform
-    if platform in ("qq_official", "qq_official_webhook"):
-        if svc is not None:
-            event.bot = svc.routes[platform].client
-        event.message_obj.raw_message = SimpleNamespace(
-            raw_data={"author": {"member_role": role}}
-        )
+    bot = svc.routes[platform].client if svc is not None else None
+    event = native_event(
+        bot, platform, str(group_id), platform=platform, member=str(sender)
+    )
+    event.message_obj.raw_message.raw_data = {"author": {"member_role": role}}
     return event
 
 
@@ -140,6 +134,30 @@ async def test_ban_user_qqofficial_svc_missing(tmp_path, monkeypatch):
     assert "qqoffice_expand" in plugin._format_ban_failure()
 
 
+@pytest.mark.parametrize(
+    ("platform", "disabled"),
+    [("qq_official", False), ("qq_official_webhook", False), ("qq_official", True)],
+)
+async def test_ai_tool_reports_builtin_expand_state(
+    tmp_path, monkeypatch, platform, disabled
+):
+    from astrbot_plugin_rg2.main import INSTALL_HINT, QQOFFICE_PLUGIN
+    from astrbot_plugin_rg2.tools.revolver_game_tool import RevolverGameTool
+    from tests.qqoffice_fake import make_context, make_plugin as make_consumer
+
+    context = make_context(FakeQQOfficeService() if disabled else None)
+    if disabled:
+        context.registry[QQOFFICE_PLUGIN].activated = False
+    plugin = make_consumer(tmp_path, monkeypatch, context=context)
+    event = make_event(platform=platform)
+    reply = await RevolverGameTool(plugin).run(event, "start")
+    if disabled:
+        assert reply == "PLATFORM_LIMIT: qqoffice_expand 已被禁用，请启用后再试。"
+    else:
+        assert reply == f"PLATFORM_LIMIT: {INSTALL_HINT}"
+    assert not plugin.ai_trigger_queue
+
+
 @pytest.mark.asyncio
 async def test_ban_user_onebot_unchanged(tmp_path, monkeypatch):
     plugin = make_plugin(tmp_path, monkeypatch)
@@ -158,13 +176,291 @@ async def test_send_group_text_onebot_and_view(tmp_path, monkeypatch):
     """OneBot 走 send_group_msg；官机走传入视图；无视图时放弃不发送。"""
     plugin, svc = make_bound_plugin(tmp_path, monkeypatch)
     bot = SimpleNamespace(send_group_msg=AsyncMock())
-    await plugin._send_group_text(bot, "123", "hi")
+    event = native_event(bot, group="123", platform="aiocqhttp")
+    await plugin._send_group_text(event, "123", "hi")
     bot.send_group_msg.assert_awaited_once_with(group_id=123, message="hi")
 
     view = svc.instance("qq_official")  # 长期视图
-    await plugin._send_group_text(None, "GID", "hi", qq_view=view)
+    event = native_event(svc.routes["qq_official"].client, "qq_official", "GID")
+    await plugin._send_group_text(event, "GID", "hi", qq_view=view)
     texts = [c for c in svc.calls if c["kind"] == "group.send"]
     assert texts and texts[0]["target"] == "GID"
 
-    await plugin._send_group_text(None, "GID", "hi")  # 无视图 → 仅告警
+    await plugin._send_group_text(event, "GID", "hi")  # 无视图 → 仅告警
     assert len([c for c in svc.calls if c["kind"] == "group.send"]) == 1
+
+
+@pytest.fixture
+async def v2_game(tmp_path, monkeypatch):
+    pytest.importorskip("astrbot_plugin_qq_official_v2adapter.v2")
+    from astrbot_plugin_qq_official_v2adapter.v2.adapter import V2Adapter
+    from astrbot_plugin_qq_official_v2adapter.v2.client import NativeView, V2Client
+    from astrbot_plugin_qq_official_v2adapter.v2.errors import V2Error
+    from astrbot_plugin_qq_official_v2adapter.v2.event import V2MessageEvent
+    from astrbot_plugin_qq_official_v2adapter.v2.extensions.callbacks import (
+        PortableButtonEvent,
+    )
+    from astrbot_plugin_qq_official_v2adapter.v2.extensions.events import ExtensionEvent
+    from astrbot_plugin_qq_official_v2adapter.v2.extensions.interactions import (
+        PortableClick,
+    )
+    from astrbot_plugin_qq_official_v2adapter.v2.messaging.convert import convert_chat
+    from astrbot_plugin_qq_official_v2adapter.v2.models import InstanceKey, RobotKey
+    from astrbot_plugin_qq_official_v2adapter.v2.protocol import RawEnvelope
+
+    from tests.qqoffice_fake import make_context, make_plugin as make_consumer
+
+    monkeypatch.setattr(
+        "astrbot.core.platform.astr_message_event.Metric.upload", AsyncMock()
+    )
+    context = make_context(None)
+    plugin = make_consumer(tmp_path, monkeypatch, context=context)
+    plugin.chamber_count = plugin.fixed_bullet_count = 1
+    write = AsyncMock(return_value={})
+    monkeypatch.setattr(NativeView, "_native_write", write)
+
+    def source(transport="websocket", intents=1 << 26):
+        identity = InstanceKey(
+            "自定义实例", RobotKey("APP-V2"), transport=transport, intents=intents
+        )
+        client = V2Client(identity)
+        send = AsyncMock(return_value={"message_id": "sent"})
+        client._state.sender = SimpleNamespace(send=send)
+        adapter = SimpleNamespace(
+            identity=identity, client=client, bot_id="bot", session_isolated=True
+        )
+        adapter.get_client = lambda: adapter.client
+        adapter.meta = lambda: V2Adapter.meta(adapter)
+        context.get_platform_inst = {identity.platform_id: adapter}.get
+
+        def message(*, button=None, member="player-openid", role="member"):
+            now = datetime.now(timezone.utc)
+            data = {
+                "id": "source",
+                "group_openid": "group-openid",
+                "timestamp": now.isoformat(),
+            }
+            if button is not None:
+                data.update(
+                    scene="group",
+                    type=11,
+                    application_id=identity.robot.appid,
+                    group_member_openid=member,
+                )
+                payload = {
+                    "op": 0,
+                    "t": "INTERACTION_CREATE",
+                    "id": "click-event",
+                    "d": data,
+                }
+                interaction = ExtensionEvent.parse(identity, payload, now.timestamp())
+                return PortableButtonEvent(
+                    adapter,
+                    interaction,
+                    PortableClick(0, button.id, button.action.data),
+                )
+            data.update(
+                content="/装填",
+                author={
+                    "member_openid": member,
+                    "member_role": role,
+                    "member_nickname": "owner",
+                },
+            )
+            payload = {
+                "op": 0,
+                "t": "GROUP_AT_MESSAGE_CREATE",
+                "id": "chat-event",
+                "d": data,
+            }
+            chat = convert_chat(
+                identity,
+                RawEnvelope(payload, now.timestamp()),
+                isolated=True,
+                bot_id="bot",
+            )
+            return V2MessageEvent(chat.message, adapter.meta(), client, chat.route)
+
+        return SimpleNamespace(
+            message=message, send=send, write=write, adapter=adapter, error=V2Error
+        )
+
+    try:
+        yield plugin, source
+    finally:
+        await plugin.terminate()
+
+
+@pytest.mark.parametrize("transport", ["websocket", "webhook"])
+async def test_v2_game_uses_bound_group_and_member_without_expand(v2_game, transport):
+    plugin, source = v2_game
+    v2 = source(transport)
+    event = v2.message()
+    assert event.bot is not v2.adapter.get_client() and plugin.qq_svc is None
+    assert await plugin._get_group_role(event, event.get_sender_id()) == "member"
+    assert not await plugin._is_group_admin(event)
+    assert await plugin._is_group_admin(v2.message(role="admin"))
+    replies = [r async for r in plugin.load_bullets(event)]
+    if transport == "websocket":
+        assert not replies
+        route, card = v2.send.await_args.args
+        assert route == event.route and card.use_markdown_ is True
+        click = v2.message(button=card.chain[1].buttons[0], member="clicker-openid")
+        await plugin.button_shoot(click)
+        assert v2.send.await_args.args[0] == click.route
+    else:
+        assert len(replies) == 1 and replies[0].use_markdown_ is False
+        v2.send.assert_not_awaited()
+        replies = [r async for r in plugin.shoot(v2.message(member="clicker-openid"))]
+        assert any("禁言" in r.get_plain_text() for r in replies)
+    v2.write.assert_awaited_once()
+    _, path, body = v2.write.await_args.args
+    assert path == "/v2/groups/group-openid/restrict_chat_setting"
+    (member,) = body["members"]
+    assert (member["op"], member["member_openid"]) == ("add", "clicker-openid")
+    assert datetime.fromisoformat(member["mute_expire_at"]).tzinfo is not None
+    assert not plugin.group_games
+
+
+@pytest.mark.parametrize(
+    "fault", ["channel", "group", "member", "robot", "generation", "stopped"]
+)
+async def test_v2_wrong_source_never_queues_plays_or_mutes(v2_game, fault):
+    from astrbot_plugin_rg2.tools.revolver_game_tool import RevolverGameTool
+
+    plugin, source = v2_game
+    v2 = source()
+    event = v2.message(role="owner")
+    if fault == "channel":
+        event.route = replace(event.route, scene="channel")
+    elif fault == "group":
+        event.message_obj.raw_message["d"]["group_openid"] = "elsewhere"
+    elif fault == "member":
+        event.message_obj.sender.user_id = "different-member"
+    elif fault == "robot":
+        event.route = replace(
+            event.route, robot=replace(event.route.robot, appid="different-app")
+        )
+    elif fault == "generation":
+        v2.adapter.client.identity = replace(event.bot.identity, generation="new")
+    else:
+        v2.adapter.client._state.closed = True
+    (notice,) = [r async for r in plugin.load_bullets(event)]
+    reason = notice.get_plain_text()
+    expected = "仅限群聊" if fault in ("channel", "group", "member") else "机器人来源"
+    assert expected in reason and "qqoffice_expand" not in reason
+    assert not await plugin._is_group_admin(event)
+    assert await plugin._ban_user(event, event.get_sender_id(), is_bannable=True) == 0
+    plugin.group_misfire[event.get_group_id()] = True
+    plugin.misfire_prob = 1
+    async for _ in plugin.on_group_message(event):
+        pass
+    reply = await RevolverGameTool(plugin).run(event, "start")
+    assert reply == f"PLATFORM_LIMIT: {reason}"
+    assert not plugin.ai_trigger_queue and not plugin.group_games
+    v2.write.assert_not_awaited()
+    v2.send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("changed", [False, True])
+async def test_v2_timeout_text_stays_on_original_generation(v2_game, changed):
+    plugin, source = v2_game
+    v2 = source(intents=1 << 30)
+    event = v2.message()
+    plugin.timeout = 0.02
+    (plain,) = [r async for r in plugin.load_bullets(event)]
+    assert plain.use_markdown_ is False and len(plain.chain) == 1
+    v2.send.assert_not_awaited()
+    (task,) = plugin.timeout_tasks.values()
+    if changed:
+        v2.adapter.client.identity = replace(event.bot.identity, generation="new")
+    await asyncio.wait_for(task, 1)
+    assert not plugin.group_games
+    if changed:
+        v2.send.assert_not_awaited()
+    else:
+        v2.send.assert_awaited_once()
+        route, text = v2.send.await_args.args
+        assert route == event.route and "游戏已自动结束" in text
+        assert v2.send.await_args.kwargs["markdown"] is False
+
+
+@pytest.mark.parametrize(
+    ("code", "phase", "reason"),
+    [
+        ("management_disabled", "not_sent", "没有启用群管理写入"),
+        ("request_deadline", "result_unknown", "没有收到禁言确认"),
+    ],
+)
+async def test_v2_mute_failure_reports_reason_without_retry(
+    v2_game, code, phase, reason
+):
+    plugin, source = v2_game
+    v2 = source()
+    v2.write.side_effect = v2.error(code, "mute failed", phase=phase)
+    event = v2.message()
+    assert not [r async for r in plugin.load_bullets(event)]
+    replies = [r.get_plain_text() async for r in plugin.shoot(event)]
+    assert reason in replies[0] and "🔇" not in replies[0]
+    v2.write.assert_awaited_once()
+
+
+async def test_v2_webhook_ai_uses_original_group_text_channel(v2_game):
+    from astrbot_plugin_rg2.tools.revolver_game_tool import RevolverGameTool
+
+    plugin, source = v2_game
+    v2 = source("webhook")
+    event = v2.message()
+    tool = RevolverGameTool(plugin)
+    for action in ("start", "status", "join"):
+        assert (await tool.run(event, action)).startswith("TRIGGER_QUEUED")
+        (trigger,) = plugin.ai_trigger_queue
+        await plugin._execute_ai_trigger(trigger)
+    assert not plugin.group_games
+    messages = [call.args[1] for call in v2.send.await_args_list]
+    assert (
+        "挑战命运" in messages[0]
+        and "当前弹膛" in messages[1]
+        and "禁言" in messages[2]
+    )
+    assert all(
+        call.args[0] == event.route and call.kwargs["markdown"] is False
+        for call in v2.send.await_args_list
+    )
+    v2.write.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    ("code", "phase", "http_status", "business_code", "fallback"),
+    [
+        ("unsupported", "not_sent", None, None, True),
+        ("qq_api_error", "rejected", 400, 304037, True),
+        ("qq_api_error", "rejected", 200, 40034127, True),
+        ("qq_api_error", "result_unknown", 403, 304037, False),
+        ("qq_api_error", "rejected", 502, 304037, False),
+        ("request_deadline", "not_sent", None, None, False),
+    ],
+)
+async def test_v2_panel_send_phase_controls_text_fallback(
+    v2_game, code, phase, http_status, business_code, fallback
+):
+    plugin, source = v2_game
+    v2 = source()
+    event = v2.message()
+    v2.send.side_effect = [
+        v2.error(
+            code,
+            "panel rejected",
+            phase=phase,
+            http_status=http_status,
+            business_code=business_code,
+        ),
+        {},
+    ]
+    assert not [r async for r in plugin.load_bullets(event)]
+    first, *rest = [call.args[1] for call in v2.send.await_args_list]
+    assert first.use_markdown_ is True and len(first.chain) == 2
+    assert len(rest) == int(fallback)
+    if rest:
+        assert rest[0].use_markdown_ is False and rest[0].chain == [first.chain[0]]
+    assert len(plugin.group_games) == 1
