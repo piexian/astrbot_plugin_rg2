@@ -10,7 +10,7 @@ import pytest
 
 
 @pytest.mark.parametrize("adapter", ["qq_official", "qq_official_webhook"])
-def test_group_button_through_host(tmp_path, adapter):
+def test_group_game_through_host(tmp_path, adapter):
     repo = Path(__file__).resolve().parents[1]
     provider_name = "astrbot_plugin_qqoffice_expand"
     provider = Path(os.environ.get("QQOFFICE_SOURCE", repo.parent / provider_name))
@@ -29,7 +29,7 @@ def test_group_button_through_host(tmp_path, adapter):
             ),
         )
     (data / "config" / "astrbot_plugin_rg2_config.json").write_text(
-        '{"max_bullet_count": 1}', encoding="utf-8"
+        '{"max_bullet_count": 1, "qq_card_enabled": false}', encoding="utf-8"
     )
     result = subprocess.run(
         [

@@ -4,7 +4,8 @@
 ## 1.4.0
 
 - 需要 AstrBot 4.30.0 或更高版本，以及 Python 3.12 或更高版本。NapCat 继续使用文字指令。
-- QQ 官方机器人在群里改用 AstrBot 自带的按钮开局、开枪和查状态。禁言和超时提醒仍由 [QQ 官方机器人扩展](https://github.com/piexian/astrbot_plugin_qqoffice_expand) 提供。如果只想用文字玩，可以在插件配置里关闭游戏按钮。
+- 通过 WebSocket 接入的内置 QQ 官方机器人和独立 QQ 官方 V2 适配器会自动使用群按钮。Webhook 和 NapCat 用文字；如果平台明确拒绝按钮，机器人会改发同一次操作的文字结果，无需手动开关。
+- 内置 QQ 机器人继续通过 [QQ 官方机器人扩展](https://github.com/piexian/astrbot_plugin_qqoffice_expand) 禁言；独立 V2 使用适配器自带的群禁言功能。
 - 每张面板的按钮有效期与游戏超时时间相同，默认 2 分钟。同一回合重复点「开枪」只算一枪。
 - 旧面板不再自动撤回。升级、换局或按钮过期后，发 `/左轮 状态` 换一张。机器人不确定面板有没有发出去时，不会重复发送。
 

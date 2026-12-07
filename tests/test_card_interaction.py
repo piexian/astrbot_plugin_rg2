@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from astrbot.api.message_components import ActionRow, Button, Plain
+from botpy.errors import ForbiddenError, ServerError
 
 from astrbot_plugin_rg2.main import QQOFFICE_PLUGIN
 from tests.qqoffice_fake import FakeGroupAPI, make_bound_plugin, native_event
@@ -54,9 +55,9 @@ async def command_panel(handler, service, **kwargs):
     return panel(event)
 
 
-@pytest.mark.parametrize("platform", ["qq_official", "qq_official_webhook"])
-async def test_command_and_each_click_send_one_fresh_panel(game, platform):
+async def test_command_and_each_click_send_one_fresh_panel(game):
     plugin, service = game
+    platform = "qq_official"
     idle = await command_panel(plugin.game_status, service, platform=platform)
     assert set(idle) == {"rg2:load"}
     load = message(service, idle["rg2:load"], platform=platform)
@@ -186,32 +187,19 @@ async def test_concurrent_click_consumes_turn_before_mute_returns(game, monkeypa
     assert [c["member_openid"] for c in service.calls] == ["U"]
 
 
-async def test_disabling_buttons_blocks_issued_mutations_but_keeps_text_commands(game):
+async def test_old_disabled_setting_does_not_disable_panels_or_clicks(game):
     plugin, service = game
-    start = (await command_panel(plugin.game_status, service))["rg2:load"]
     plugin.config["qq_card_enabled"] = False
+    start = (await command_panel(plugin.game_status, service))["rg2:load"]
     click = message(service, start)
     await plugin.button_load(click)
-    assert "已关闭" in sent_chain(click)[0].text and not plugin.group_games
-    load = message(service)
-    (loaded,) = await results(plugin.load_bullets, load)
-    assert isinstance(loaded.chain[0], Plain)
-    load.send.assert_not_awaited()
-
-    plugin.config["qq_card_enabled"] = True
-    running = await command_panel(plugin.game_status, service)
-    plugin.config["qq_card_enabled"] = False
-    for handler, button, text in (
-        (plugin.button_shoot, "rg2:shoot", "已关闭"),
-        (plugin.button_status, "rg2:status", "第1膛"),
-    ):
-        click = message(service, running[button])
-        await handler(click)
-        (plain,) = sent_chain(click)
-        assert isinstance(plain, Plain) and text in plain.text
-    assert await results(plugin.shoot, message(service))
-    (status,) = await results(plugin.game_status, message(service))
-    assert "第2膛" in status.chain[0].text
+    running = panel(click)
+    shoot = message(service, running["rg2:shoot"])
+    await plugin.button_shoot(shoot)
+    status = message(service, panel(shoot)["rg2:status"])
+    await plugin.button_status(status)
+    assert "第2膛" in status.send.await_args.args[0].get_plain_text()
+    assert panel(status)["rg2:shoot"].action.data["turn"] == 1
 
 
 @pytest.mark.parametrize("scene", ["guild", "c2c"])
@@ -277,14 +265,100 @@ async def test_dependency_notice_uses_only_the_current_native_click(
     assert service.calls == calls_before
 
 
+@pytest.mark.parametrize("platform", ["qq_official_webhook", "aiocqhttp", "telegram"])
+async def test_excluded_platform_never_builds_or_handles_game_buttons(
+    game, platform, monkeypatch
+):
+    plugin, service = game
+    button = (await command_panel(plugin.game_status, service))["rg2:load"]
+    monkeypatch.setattr(
+        "astrbot_plugin_rg2.main.build_panel_row",
+        lambda *args: pytest.fail("不应创建按钮"),
+    )
+    event = message(service, platform=platform)
+    (plain,) = await results(plugin.game_status, event)
+    assert plain.use_markdown_ is False and plain.get_plain_text()
+    click = message(service, button, platform=platform)
+    await plugin.button_load(click)
+    click.send.assert_not_awaited()
+    assert not plugin.group_games and not click.is_stopped()
+
+
+async def test_known_missing_botpy_intent_uses_text_until_changed(game):
+    plugin, service = game
+    client = service.routes["A"].client
+    client.intents = 1 << 30
+    event = message(service)
+    (plain,) = await results(plugin.load_bullets, event)
+    assert plain.use_markdown_ is False and len(plain.chain) == 1
+    event.send.assert_not_awaited()
+    client.intents |= 1 << 26
+    assert "rg2:shoot" in await command_panel(plugin.game_status, service)
+
+
 @pytest.mark.parametrize("entry", ["load", "status", "button", "ai"])
-async def test_uncertain_native_send_is_not_repeated(game, entry):
+@pytest.mark.parametrize("text_error", [None, TimeoutError("文本结果不明")])
+async def test_rejected_panel_sends_original_text_once(
+    game, entry, text_error, monkeypatch
+):
+    plugin, service = game
+    event = message(service)
+    if entry == "button":
+        monkeypatch.setattr(plugin, "_create_chambers", lambda n: [True] + [False] * 5)
+        shoot = (await command_panel(plugin.load_bullets, service))["rg2:shoot"]
+        event = message(service, shoot)
+    event.send.side_effect = [ForbiddenError("没有发消息按钮组件的权限"), text_error]
+    if entry == "ai":
+        await plugin.ai_start_game(event)
+    elif entry == "button":
+        await plugin.button_shoot(event)
+    else:
+        handler = plugin.load_bullets if entry == "load" else plugin.game_status
+        assert await results(handler, event) == []
+    card, plain = [call.args[0] for call in event.send.await_args_list]
+    assert card.use_markdown_ is True and isinstance(card.chain[1], ActionRow)
+    assert plain.use_markdown_ is False and len(plain.chain) == 1
+    assert plain.chain[0].text == card.chain[0].text and event.is_stopped()
+    assert [call["kind"] for call in service.calls] == (
+        ["group.mute_member"] if entry == "button" else []
+    )
+    assert bool(plugin.group_games) == (entry in ("load", "ai"))
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ValueError("Unsupported QQ inline keyboard button action."),
+        ServerError("没有发消息按钮组件的权限"),
+        ServerError("无Markdown模板权限"),
+        ServerError("无markdown模板权限"),
+    ],
+)
+async def test_specific_keyboard_errors_send_text(game, error):
+    plugin, service = game
+    event = message(service)
+    event.send.side_effect = [error, None]
+    assert await results(plugin.game_status, event) == []
+    card, plain = [call.args[0] for call in event.send.await_args_list]
+    assert plain.chain == [card.chain[0]] and plain.use_markdown_ is False
+
+
+@pytest.mark.parametrize("entry", ["load", "status", "button", "ai"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        TimeoutError("delivery unknown"),
+        ServerError("Bad Gateway"),
+        ValueError("unknown"),
+    ],
+)
+async def test_uncertain_native_send_is_not_repeated(game, entry, error):
     plugin, service = game
     event = message(service)
     if entry == "button":
         shoot = (await command_panel(plugin.load_bullets, service))["rg2:shoot"]
         event = message(service, shoot)
-    event.send.side_effect = TimeoutError("delivery unknown")
+    event.send.side_effect = error
     if entry == "ai":
         await plugin.ai_start_game(event)
     elif entry == "button":
@@ -333,6 +407,39 @@ async def test_terminate_cancels_inflight_timeout_notification(game, monkeypatch
         release.set()
         await task
     assert not service.calls and not plugin.timeout_tasks
+
+
+@pytest.mark.parametrize("missing_bot", [True, False])
+async def test_other_group_ai_and_timeout_reply_to_original_event(game, missing_bot):
+    plugin, service = game
+    plugin.timeout = 0.02
+    event = native_event(SimpleNamespace(), "chat-1", "room-X", platform="telegram")
+    if missing_bot:
+        del event.bot
+    await plugin.ai_start_game(event)
+    (task,) = plugin.timeout_tasks.values()
+    await asyncio.wait_for(task, 1)
+    opened, expired = [call.args[0] for call in event.send.await_args_list]
+    assert "挑战命运" in opened.get_plain_text()
+    assert "游戏已自动结束" in expired.get_plain_text()
+    for result in (opened, expired):
+        assert result.use_markdown_ is False and len(result.chain) == 1
+        assert isinstance(result.chain[0], Plain)
+    assert not plugin.group_games and not service.calls
+
+
+@pytest.mark.parametrize("failure", [PermissionError("拒绝发送文字"), TimeoutError()])
+async def test_other_group_text_failure_does_not_send_a_second_reply(game, failure):
+    plugin, service = game
+    event = native_event(None, "chat-1", "room-X", platform="telegram")
+    del event.bot
+    await plugin._send_group_text(event, "another-room", "不应发送")
+    event.send.assert_not_awaited()
+    event.send.side_effect = failure
+    await plugin.ai_start_game(event)
+    (text,) = sent_chain(event)
+    assert isinstance(text, Plain) and "挑战命运" in text.text
+    assert len(plugin.group_games) == 1 and not service.calls
 
 
 async def test_onebot_and_ai_text_paths(game):

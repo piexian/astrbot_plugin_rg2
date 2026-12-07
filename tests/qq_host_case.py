@@ -1,4 +1,4 @@
-"""由 test_qq_host 在临时宿主目录中运行，每次处理一条群指令和一次点击。"""
+"""在隔离宿主中验证 QQ 群命令、按钮回调和实际出站载荷。"""
 
 import asyncio
 import json
@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
 import httpx
+from botpy.errors import ForbiddenError
 from botpy.http import BotHttp
 from botpy.robot import Token
 
@@ -63,11 +64,18 @@ async def make_ingress(adapter, queue):
 
 async def exercise(host, adapter_type):
     calls = defaultdict(list)
+    reject_keyboards = False
 
     async def local_qq(http, route, **kwargs):
         path = urlsplit(route.url).path
         requests = calls[route.method, path]
         requests.append(kwargs.get("json"))
+        if (
+            reject_keyboards
+            and path.endswith("/messages")
+            and requests[-1].get("keyboard")
+        ):
+            raise ForbiddenError("没有发消息按钮组件的权限")
         if path == "/users/@me":
             return {"id": "314159", "username": "offline"}
         if path == "/gateway/bot":
@@ -107,55 +115,99 @@ async def exercise(host, adapter_type):
             host.pipeline_scheduler_mapping[config_id].execute(event), 10
         )
 
-    with patch.object(BotHttp, "request", local_qq):
-        dispatch = await make_ingress(adapter, host.event_queue)
-        outbox = calls["POST", "/v2/groups/group/messages"]
+    async def command(text, seq, member):
         await process(
             "GROUP_AT_MESSAGE_CREATE",
             {
-                "id": "command",
+                "id": f"command-{seq}",
                 "group_openid": "group",
-                "content": "/装填",
-                "author": {"member_openid": "starter", "member_role": "member"},
+                "content": text,
+                "author": {"member_openid": member, "member_role": "member"},
             },
-            1,
+            seq,
         )
-        (panel,) = outbox
-        assert panel["msg_id"] == "command"
-        (row,) = panel["keyboard"]["content"]["rows"]
-        (shoot,) = [button for button in row["buttons"] if button["id"] == "rg2:shoot"]
-        token = shoot["action"]["data"]
-        assert token.startswith("astrbot:")
 
-        group_api = type(sdk.instance(cfg["id"]).group)
-        with patch.object(
-            group_api, "mute_member", autospec=True, side_effect=group_api.mute_member
-        ) as mute:
-            await process(
-                "INTERACTION_CREATE",
-                {
-                    "id": "click",
-                    "application_id": cfg["appid"],
-                    "scene": "group",
+    async def click(token, seq):
+        await process(
+            "INTERACTION_CREATE",
+            {
+                "id": "click",
+                "application_id": cfg["appid"],
+                "scene": "group",
+                "type": 11,
+                "group_openid": "group",
+                "group_member_openid": "clicker",
+                "data": {
                     "type": 11,
-                    "group_openid": "group",
-                    "group_member_openid": "clicker",
-                    "data": {
-                        "type": 11,
-                        "resolved": {"button_id": shoot["id"], "button_data": token},
-                    },
+                    "resolved": {"button_id": "rg2:shoot", "button_data": token},
                 },
-                2,
+            },
+            seq,
+        )
+
+    plugin = host.star_context.get_registered_star("astrbot_plugin_rg2").star_cls
+    group_api = type(sdk.instance(cfg["id"]).group)
+    with (
+        patch.object(BotHttp, "request", local_qq),
+        patch.object(
+            group_api, "mute_member", autospec=True, side_effect=group_api.mute_member
+        ) as mute,
+    ):
+        dispatch = await make_ingress(adapter, host.event_queue)
+        outbox = calls["POST", "/v2/groups/group/messages"]
+        if adapter_type == "qq_official_webhook":
+            from astrbot.core.platform.button_interaction import encode_button_callback
+
+            with patch(f"{type(plugin).__module__}.build_panel_row") as build:
+                await command("/装填", 1, "starter")
+                (loaded,) = outbox
+                assert loaded["msg_id"] == "command-1" and loaded["content"]
+                (group,) = plugin.group_games
+                token = encode_button_callback(
+                    "rg2:shoot", {**plugin._panel_data(group), "turn": 0}
+                )
+                await click(token, 2)
+                assert plugin.group_games[group]["shot_count"] == 0
+                mute.assert_not_awaited()
+                await command("/开枪", 3, "clicker")
+                build.assert_not_called()
+            assert any(
+                "禁言" in msg["content"]
+                for msg in outbox
+                if msg.get("msg_id") == "command-3"
             )
+            assert all(
+                msg["msg_type"] == 0
+                and not msg.get("keyboard")
+                and not msg.get("markdown")
+                for msg in outbox
+            )
+        else:
+            await command("/装填", 1, "starter")
+            (panel,) = outbox
+            assert panel["msg_id"] == "command-1"
+            (row,) = panel["keyboard"]["content"]["rows"]
+            (shoot,) = [b for b in row["buttons"] if b["id"] == "rg2:shoot"]
+            token = shoot["action"]["data"]
+            assert token.startswith("astrbot:")
+            await click(token, 2)
+            _, reply = outbox
+            assert reply["event_id"] == "gateway-2" and not reply.get("msg_id")
+            assert "禁言" in reply["markdown"]["content"] and reply["keyboard"]
+
+            reject_keyboards = True
+            await command("/装填", 3, "starter")
+            rejected, plain = outbox[2:-1], outbox[-1]
+            assert rejected and all(msg.get("keyboard") for msg in rejected)
+            assert plain["content"] == rejected[0]["markdown"]["content"]
+            assert plain["msg_id"] == "command-3" and plain["msg_type"] == 0
+            assert not plain.get("keyboard") and not plain.get("markdown")
         mute.assert_awaited_once()
         assert mute.await_args.args[1:3] == ("group", "clicker")
         assert calls["PUT", "/interactions/click"] == [{"code": 0}]
         (restriction,) = calls["POST", "/v2/groups/group/restrict_chat_setting"]
         (member,) = restriction["members"]
         assert member["member_openid"] == "clicker" and member["op"] == "add"
-        _, reply = outbox
-        assert reply["event_id"] == "gateway-2" and not reply.get("msg_id")
-        assert "禁言" in reply["markdown"]["content"]
 
 
 async def run(adapter_type):

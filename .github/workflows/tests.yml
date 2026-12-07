@@ -50,6 +50,13 @@ jobs:
           ref: 829edce4597ae692d6125897d7ca33c96df80e33
           path: astrbot_plugin_qqoffice_expand
 
+      - name: 检出独立 QQ V2 适配器
+        uses: actions/checkout@v7
+        with:
+          repository: Astrhub/astrbot_plugin_qq_official_v2adapter
+          ref: 37757fcfcb72ea2aeff6677e9e62ca8e18c2a1f0
+          path: astrbot_plugin_qq_official_v2adapter
+
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
@@ -58,10 +65,12 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install "astrbot==${{ matrix.astrbot }}" pyyaml pytest pytest-asyncio
+          pip install "astrbot==${{ matrix.astrbot }}" pyyaml pytest pytest-asyncio -r ../astrbot_plugin_qq_official_v2adapter/requirements.txt
 
       # 测试用裸 async def，需要 pytest-asyncio 的 auto 模式。
       - name: 运行单元测试
+        env:
+          ASTRBOT_ROOT: ${{ runner.temp }}/rg2-astrbot
         run: python -m pytest -q --asyncio-mode=auto tests/
 
       - name: 校验 Python 语法

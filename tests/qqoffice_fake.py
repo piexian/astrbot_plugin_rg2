@@ -168,19 +168,15 @@ def make_context(service):
     )
 
 
-def make_plugin(tmp_path, monkeypatch, card_enabled=True, context=None):
+def make_plugin(tmp_path, monkeypatch, context=None):
     monkeypatch.setattr(
         "astrbot_plugin_rg2.main.StarTools.get_data_dir", lambda name: tmp_path
     )
-    return RevolverGunPlugin(
-        context or make_context(None), {"qq_card_enabled": card_enabled}
-    )
+    return RevolverGunPlugin(context or make_context(None), {})
 
 
-def make_bound_plugin(
-    tmp_path, monkeypatch, card_enabled=True, appid="APP-1", platform_id="A"
-):
+def make_bound_plugin(tmp_path, monkeypatch, appid="APP-1", platform_id="A"):
     service = FakeQQOfficeService(platform_id, appid)
-    plugin = make_plugin(tmp_path, monkeypatch, card_enabled, make_context(service))
+    plugin = make_plugin(tmp_path, monkeypatch, make_context(service))
     assert plugin._try_bind_qqoffice()
     return plugin, service

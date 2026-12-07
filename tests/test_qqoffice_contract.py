@@ -55,7 +55,7 @@ def make_adapter(pid="A", appid="bot-A"):
     client.loop = asyncio.get_running_loop()
     client.api = NS(_http=http)
     client.http = http
-    client.intents = 1 << 30
+    client.intents = (1 << 30) | (1 << 26)
     client._connection = NS(
         state=ConnectionState(client.ws_dispatch, client.api), _session_list=[]
     )
@@ -65,7 +65,7 @@ def make_adapter(pid="A", appid="bot-A"):
         client=client,
         get_client=lambda: client,
         meta=lambda: NS(name="qq_official", id=pid),
-        intents=NS(value=1 << 30),
+        intents=NS(value=client.intents),
     )
 
 
@@ -90,7 +90,7 @@ async def pair(tmp_path, monkeypatch):
     provider = Provider(context, {"retry_max": 0})
     meta = NS(name=QQOFFICE_PLUGIN, activated=True, star_cls=provider, version="0.3.0")
     registry[QQOFFICE_PLUGIN] = meta
-    consumer = RevolverGunPlugin(context, {"qq_card_enabled": True})
+    consumer = RevolverGunPlugin(context, {})
     try:
         yield NS(
             provider=provider,
@@ -173,9 +173,10 @@ async def test_closed_provider_rejected_and_consumer_unbinds(pair):
 async def test_delayed_send_timeout_is_not_replayed(pair):
     await start(pair)
     client = pair.adapters["A"].client
-    delayed = pair.consumer._delay_view_for(native_event(client))
+    event = native_event(client)
+    delayed = pair.consumer._delay_view_for(event)
     client.http.fail_messages = True
-    await pair.consumer._send_group_text(None, "G", "通知", qq_view=delayed)
+    await pair.consumer._send_group_text(event, "G", "通知", qq_view=delayed)
     assert len(client.http.calls) == 1
     assert client.http.calls[0][1] == "/v2/groups/G/messages"
     assert not pair.adapters["B"].client.http.calls
@@ -193,7 +194,7 @@ async def test_real_provider_mute_and_delayed_identity_guard(pair):
     delayed = pair.consumer._delay_view_for(event)
     replacement = make_adapter("A", "different-bot")
     pair.manager._inst_map["A"] = {"inst": replacement}
-    await pair.consumer._send_group_text(None, "G", "通知", qq_view=delayed)
+    await pair.consumer._send_group_text(event, "G", "通知", qq_view=delayed)
     assert replacement.client.http.calls == []
 
 
@@ -243,10 +244,11 @@ async def test_dependency_probe_does_not_bind_or_send(pair):
 async def test_delayed_notification_follows_same_robot_after_reload(pair):
     await start(pair)
     old_client = pair.adapters["A"].client
-    delayed = pair.consumer._delay_view_for(native_event(old_client))
+    event = native_event(old_client)
+    delayed = pair.consumer._delay_view_for(event)
     replacement = make_adapter("A", "bot-A")
     pair.manager._inst_map["A"] = {"inst": replacement}
-    await pair.consumer._send_group_text(None, "G", "通知", qq_view=delayed)
+    await pair.consumer._send_group_text(event, "G", "通知", qq_view=delayed)
     assert not old_client.http.calls
     assert [call[1] for call in replacement.client.http.calls] == [
         "/v2/groups/G/messages"
