@@ -1,69 +1,51 @@
-from astrbot_plugin_rg2.core.qq_official import (
-    QQInteractionShim,
-    build_game_keyboard,
-    build_start_keyboard,
-    is_qq_official_event,
-    parse_interaction,
-)
+import pytest
+
+from astrbot.api.event.filter import ButtonActionFilter
+from astrbot.core.platform import button_interaction
+from astrbot.core.star.register.star_handler import get_handler_full_name
+from astrbot.core.star.star_handler import star_handlers_registry
+
+from astrbot_plugin_rg2.core.qq_official import build_panel_row
+from astrbot_plugin_rg2.main import RevolverGunPlugin
+from tests.qqoffice_fake import native_event
 
 
-class FakeEvent:
-    def __init__(self, platform_name):
-        self._platform_name = platform_name
-
-    def get_platform_name(self):
-        return self._platform_name
-
-
-def test_is_qq_official_event():
-    assert is_qq_official_event(FakeEvent("qq_official"))
-    assert is_qq_official_event(FakeEvent("qq_official_webhook"))
-    assert not is_qq_official_event(FakeEvent("aiocqhttp"))
-    assert not is_qq_official_event(FakeEvent("unknown_platform"))
-
-
-def test_build_game_keyboard():
-    kb = build_game_keyboard("GID")
-    buttons = kb["content"]["rows"][0]["buttons"]
-    datas = {b["action"]["data"] for b in buttons}
-    assert datas == {"rg2:shoot:GID", "rg2:status:GID"}
-    assert all(b["action"]["type"] == 1 for b in buttons)
-
-
-def test_parse_interaction():
-    assert parse_interaction("rg2:shoot:GID") == ("shoot", "GID")
-    assert parse_interaction("rg2:status:GID") == ("status", "GID")
-    assert parse_interaction("rg2:load:GID") == ("load", "GID")
-    assert parse_interaction("rg2:unknown:GID") is None
-    assert parse_interaction("other:shoot:GID") is None
-    assert parse_interaction("") is None
-    assert parse_interaction(None) is None
+def test_buttons_match_exactly_one_registered_handler():
+    handlers = [
+        RevolverGunPlugin.button_load,
+        RevolverGunPlugin.button_shoot,
+        RevolverGunPlugin.button_status,
+    ]
+    filters = []
+    for handler in handlers:
+        metadata = star_handlers_registry.get_handler_by_full_name(
+            get_handler_full_name(handler)
+        )
+        (action_filter,) = [
+            f for f in metadata.event_filters if isinstance(f, ButtonActionFilter)
+        ]
+        filters.append(action_filter)
+    buttons = build_panel_row({}, None, 30).buttons + build_panel_row({}, 0, 30).buttons
+    for i, button in enumerate(buttons):
+        event = native_event(None, button=button)
+        assert [f.filter(event, None) for f in filters] == [i == j for j in range(3)]
+    assert not any(f.filter(native_event(None, text="/开枪"), None) for f in filters)
 
 
-def test_build_start_keyboard():
-    kb = build_start_keyboard("GID")
-    buttons = kb["content"]["rows"][0]["buttons"]
-    assert len(buttons) == 1
-    assert buttons[0]["action"]["data"] == "rg2:load:GID"
-    assert buttons[0]["action"]["type"] == 1
-
-
-def test_shim():
-    shim = QQInteractionShim(None, "GID", "MID")
-    assert shim.message_obj.group_id == "GID"
-    assert shim.bot is None
-    assert shim.get_sender_id() == "MID"
-    assert shim.get_sender_name() == "玩家"
-    assert shim.is_admin() is False
-    assert shim.get_platform_name() == "qq_official"
-    assert shim.unified_msg_origin == "qq_official:GroupMessage:GID"
-    assert shim.qq_view is None  # 不携带视图时不得用于发送
-
-
-def test_shim_carries_bound_view():
-    """回调替身只读携带原始事件绑定的视图，不构造发送能力。"""
-    sentinel = object()
-    shim = QQInteractionShim(None, "GID", "MID", qq_view=sentinel)
-    assert shim.qq_view is sentinel
-    assert not hasattr(shim, "send_rich")
-    assert not hasattr(shim, "group")
+@pytest.mark.parametrize("turn", [None, 0])
+def test_row_deadline_expires_all_its_actions(monkeypatch, turn):
+    row = build_panel_row({"round_id": "round"}, turn, 30)
+    expires = row.action_expires_at
+    tokens = [
+        button_interaction.encode_button_callback(
+            b.id, b.action.data, expires_at=expires
+        )
+        for b in row.buttons
+    ]
+    assert [button_interaction.decode_button_callback(t)[0] for t in tokens] == [
+        b.id for b in row.buttons
+    ]
+    monkeypatch.setattr(button_interaction.time, "time", lambda: expires + 1)
+    for token in tokens:
+        with pytest.raises(button_interaction.ButtonActionExpiredError):
+            button_interaction.decode_button_callback(token)

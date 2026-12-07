@@ -66,10 +66,10 @@
     "hint": "AI触发工具后的等待时间。修改后需重载插件生效"
   },
   "qq_card_enabled": {
-    "description": "QQ官方机器人平台启用卡片交互（Markdown卡片+按钮）",
+    "description": "在 QQ 官方机器人群聊中启用原生游戏按钮",
     "type": "bool",
     "default": true,
-    "hint": "开启后QQ官机群聊中装填会发送带按钮的卡片，点击按钮即可开枪/查状态（需安装 qqoffice_expand 插件）"
+    "hint": "开启后可用按钮开始游戏、开枪或查看状态；关闭后请使用文字指令。"
   },
   "custom_texts": {
     "type": "template_list",

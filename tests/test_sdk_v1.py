@@ -11,8 +11,13 @@ from astrbot_plugin_rg2.public_api import (
     ServiceAPIVersionError,
 )
 
-from tests.test_card_interaction import make_bound_plugin, make_context, make_plugin
-from tests.qqoffice_fake import FakeProviderStar, FakeQQOfficeService
+from tests.qqoffice_fake import (
+    FakeProviderStar,
+    FakeQQOfficeService,
+    make_bound_plugin,
+    make_context,
+    make_plugin,
+)
 
 STATUS_KEYS = {"api_version", "instance_id", "state", "ready", "reason", "dependencies"}
 DEP_KEYS = {
@@ -263,7 +268,6 @@ async def test_consumer_loads_first_then_provider(tmp_path, monkeypatch):
     context.get_registered_star = lambda name: meta_of(svc)
     await plugin._on_expand_loaded(SimpleNamespace(name=QQOFFICE_PLUGIN))
     assert plugin.qq_svc is svc
-    assert svc._subs["INTERACTION_CREATE"]  # 已订阅按钮回调
     dep = plugin.get_service().get_status()["dependencies"]["qqoffice"]
     assert dep["available"] is True and dep["state"] == "bound"
 
@@ -279,7 +283,7 @@ async def test_provider_unload_rebind_cycle(tmp_path, monkeypatch):
 
     await plugin._on_expand_unloaded(SimpleNamespace(name=QQOFFICE_PLUGIN))
     assert plugin.qq_svc is None
-    assert old_svc._subs["INTERACTION_CREATE"] == []
+    assert plugin.qqoffice_dependency_status()["available"] is False
     # 幂等：重复卸载广播不再动作
     await plugin._on_expand_unloaded(SimpleNamespace(name=QQOFFICE_PLUGIN))
     assert plugin.qq_svc is None
@@ -291,7 +295,7 @@ async def test_provider_unload_rebind_cycle(tmp_path, monkeypatch):
     # 幂等：重复加载广播不重复绑定
     await plugin._on_expand_loaded(SimpleNamespace(name=QQOFFICE_PLUGIN))
     assert plugin.qq_svc is new_svc
-    assert len(new_svc._subs["INTERACTION_CREATE"]) == 1
+    assert plugin.qqoffice_dependency_status()["available"] is True
 
 
 @pytest.mark.asyncio
@@ -299,3 +303,30 @@ async def test_hooks_ignore_other_plugins(tmp_path, monkeypatch):
     plugin, svc = make_bound_plugin(tmp_path, monkeypatch)
     await plugin._on_expand_unloaded(SimpleNamespace(name="another_plugin"))
     assert plugin.qq_svc is not None  # 不受无关插件卸载影响
+
+
+@pytest.mark.parametrize(
+    ("method", "reason"),
+    [("get_service", "bind_failed"), ("get_status", "status_query_failed")],
+)
+def test_provider_error_invalidates_old_binding(tmp_path, monkeypatch, method, reason):
+    plugin, svc = make_bound_plugin(tmp_path, monkeypatch)
+    star = plugin.context.get_registered_star(QQOFFICE_PLUGIN).star_cls
+
+    def fail(**kwargs):
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(star if method == "get_service" else svc, method, fail)
+    dep = plugin.qqoffice_dependency_status()
+    assert dep["available"] is False and dep["reason"] == reason
+    assert not plugin._try_bind_qqoffice() and plugin.qq_svc is None
+
+
+def test_registry_replacement_is_unavailable_until_bound(tmp_path, monkeypatch):
+    plugin, old = make_bound_plugin(tmp_path, monkeypatch)
+    new = FakeQQOfficeService()
+    plugin.context.get_registered_star = lambda _: meta_of(new)
+    assert not plugin.qqoffice_dependency_status()["available"]
+    assert plugin.qq_svc is old
+    assert plugin._try_bind_qqoffice() and plugin.qq_svc is new
+    assert plugin.qqoffice_dependency_status()["available"]

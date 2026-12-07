@@ -6,7 +6,7 @@ import pytest
 
 from astrbot_plugin_rg2.main import RevolverGunPlugin
 
-from tests.qqoffice_fake import FakeQQOfficeService
+from tests.qqoffice_fake import FakeQQOfficeService, native_event
 
 
 def make_plugin(tmp_path, monkeypatch):
@@ -38,20 +38,11 @@ def make_bound_plugin(tmp_path, monkeypatch, appid="APP-1", platform_id="qq_offi
 def make_event(
     platform="aiocqhttp", group_id="123", sender="456", role="member", svc=None
 ):
-    event = SimpleNamespace()
-    event.message_obj = SimpleNamespace(group_id=group_id)
-    event.unified_msg_origin = f"{platform}:GroupMessage:{group_id}"
-    event.get_sender_id = lambda: sender
-    event.get_sender_name = lambda: "测试员"
-    event.is_admin = lambda: False
-    event.get_platform_name = lambda: platform
-    event.get_platform_id = lambda: platform
-    if platform in ("qq_official", "qq_official_webhook"):
-        if svc is not None:
-            event.bot = svc.routes[platform].client
-        event.message_obj.raw_message = SimpleNamespace(
-            raw_data={"author": {"member_role": role}}
-        )
+    bot = svc.routes[platform].client if svc is not None else None
+    event = native_event(
+        bot, platform, str(group_id), platform=platform, member=str(sender)
+    )
+    event.message_obj.raw_message.raw_data = {"author": {"member_role": role}}
     return event
 
 
