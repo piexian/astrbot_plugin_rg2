@@ -1,0 +1,88 @@
+name: Tests
+
+on:
+  push:
+    branches: [master]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - 'LICENSE'
+      - '.gitignore'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'plans/**'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tests:
+    name: Pytest (Python 3.12, AstrBot ${{ matrix.astrbot }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        astrbot: ["4.30.0", "4.30.3"]
+    defaults:
+      run:
+        working-directory: astrbot_plugin_rg2
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v7
+        with:
+          path: astrbot_plugin_rg2
+
+      - name: 检出 QQ 官机扩展
+        uses: actions/checkout@v7
+        with:
+          repository: piexian/astrbot_plugin_qqoffice_expand
+          ref: 829edce4597ae692d6125897d7ca33c96df80e33
+          path: astrbot_plugin_qqoffice_expand
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          pip install "astrbot==${{ matrix.astrbot }}" pyyaml pytest pytest-asyncio
+
+      # 测试用裸 async def，需要 pytest-asyncio 的 auto 模式。
+      - name: 运行单元测试
+        run: python -m pytest -q --asyncio-mode=auto tests/
+
+      - name: 校验 Python 语法
+        run: python -m compileall -q .
+
+      - name: 校验 metadata.yaml 与 _conf_schema.json
+        run: |
+          python - <<'PY'
+          import json
+
+          import yaml
+
+          meta = yaml.safe_load(open("metadata.yaml", encoding="utf-8"))
+          assert isinstance(meta, dict), "metadata.yaml 应为映射"
+          # 旧版 metadata 用 description 表示简介，这里兼容两种写法。
+          if "desc" not in meta and isinstance(meta.get("description"), str):
+              meta["desc"] = meta["description"]
+          for field in ("name", "desc", "version", "author"):
+              assert isinstance(meta.get(field), str), f"metadata.yaml 缺少字符串字段 {field}"
+
+          schema = json.load(open("_conf_schema.json", encoding="utf-8"))
+          assert isinstance(schema, dict) and schema, "_conf_schema.json 不能为空"
+          print("metadata.yaml 与 _conf_schema.json OK")
+          PY

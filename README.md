@@ -4,7 +4,7 @@
 
 [![AstrBot Plugin](https://img.shields.io/badge/AstrBot-Plugin-blue.svg)](https://docs.astrbot.app/)
 [![Version](https://img.shields.io/badge/version-1.3.5-green.svg)](https://github.com/piexian/astrbot_plugin_rg2)
-[![Python](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
+[![Python](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/)
 
 ## ✨ 核心特性
 
@@ -23,8 +23,8 @@
 ## 🚀 快速开始
 
 ### 安装要求
-- AstrBot v3.5.0+
-- Python 3.10+
+- AstrBot v4.30.0+
+- Python 3.12+
 - 支持平台：NapCat（OneBot v11 协议）、QQ 官方机器人（qq_official / qq_official_webhook，支持卡片按钮交互，禁言需机器人为群管理员）
 - QQ 官机平台需安装 [astrbot_plugin_qqoffice_expand](https://github.com/piexian/astrbot_plugin_qqoffice_expand)，且要求其支持 SDK v1 公开接口（即提供 `get_service(api_version=1)`）；本插件通过 AstrBot 原生注册表（`Context.get_registered_star`）发现并绑定其公开服务，不使用旧版内部发送接口
 - 旧版提供者没有公开接口时提示升级；依赖成功加载后通过本体钩子自动补绑，无需反复重载消费者
