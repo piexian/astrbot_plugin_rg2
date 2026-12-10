@@ -8,13 +8,13 @@ import pytest
 from astrbot.api.message_components import ActionRow, Button, Plain
 from botpy.errors import ForbiddenError, ServerError
 
-from astrbot_plugin_rg2.main import QQOFFICE_PLUGIN
-from tests.qqoffice_fake import FakeGroupAPI, make_bound_plugin, native_event
+from astrbot_plugin_rg2.core.qq_official import GameGroup
+from tests.qqoffice_fake import FakeGroupAPI, make_native_plugin, native_event
 
 
 @pytest.fixture
 async def game(tmp_path, monkeypatch):
-    plugin, service = make_bound_plugin(tmp_path, monkeypatch)
+    plugin, service = make_native_plugin(tmp_path, monkeypatch, platform_id="A")
     plugin.fixed_bullet_count = 1
     monkeypatch.setattr(
         plugin, "_create_chambers", lambda n: [False, True] + [False] * 4
@@ -26,8 +26,7 @@ async def game(tmp_path, monkeypatch):
 
 
 def message(service, button=None, *, pid="A", **kwargs):
-    route = service.routes[pid]
-    return native_event(route.client, pid, button=button, appid=route.appid, **kwargs)
+    return service.routes[pid].event(button=button, **kwargs)
 
 
 async def results(handler, event):
@@ -132,6 +131,10 @@ async def test_same_group_on_two_instances_has_independent_games(game):
         "appid",
         "stale_client",
         "no_client",
+        "missing_source",
+        "instance_source",
+        "revoked_source",
+        "forged_source",
         "payload",
     ],
 )
@@ -149,6 +152,14 @@ async def test_untrusted_native_click_does_nothing(game, invalid):
         click.message_obj.raw_message.application_id = "other"
     elif invalid == "stale_client":
         service.routes["A"].reload()
+    elif invalid == "missing_source":
+        click.set_extra("qqoffice_source", None)
+    elif invalid == "instance_source":
+        click.set_extra("qqoffice_source", await service.bind_instance("A"))
+    elif invalid == "revoked_source":
+        service.routes["A"].issued.clear()
+    elif invalid == "forged_source":
+        click.get_extra("qqoffice_source")["source_id"] = "unissued"
     elif invalid == "no_client":
         click.bot = None
     else:
@@ -169,7 +180,7 @@ async def test_concurrent_click_consumes_turn_before_mute_returns(game, monkeypa
     async def slow_mute(api, *args):
         entered.set()
         await release.wait()
-        await mute(api, *args)
+        return await mute(api, *args)
 
     monkeypatch.setattr(FakeGroupAPI, "mute_member", slow_mute)
     shoot = (await command_panel(plugin.load_bullets, service))["rg2:shoot"]
@@ -228,7 +239,7 @@ async def test_non_group_qq_never_plays_or_mutes(game, scene):
 
 @pytest.mark.parametrize(
     ("state", "reason"),
-    [("missing", "未发现"), ("disabled", "已被禁用"), ("unready", "尚未就绪")],
+    [("missing", "未发现"), ("disabled", "已被禁用"), ("unready", "尚未同时提供")],
 )
 async def test_dependency_notice_uses_only_the_current_native_click(
     game, state, reason
@@ -243,12 +254,11 @@ async def test_dependency_notice_uses_only_the_current_native_click(
     old_client = message(service, button)
     service.routes["A"].reload()
     service.add_route("B", "APP-1")
+    plugin.context.handles.clear()
     if state == "missing":
-        plugin.context.registry.clear()
+        plugin.context.metadata.clear()
     elif state == "disabled":
-        plugin.context.registry[QQOFFICE_PLUGIN].activated = False
-    else:
-        service.state = "initializing"
+        plugin.context.metadata[0].activated = False
     click = message(service, button)
     await plugin.button_shoot(click)
     (notice,) = sent_chain(click)
@@ -370,19 +380,21 @@ async def test_uncertain_native_send_is_not_repeated(game, entry, error):
     assert not service.calls
 
 
-@pytest.mark.parametrize("same_robot", [True, False])
-async def test_timeout_only_notifies_original_identity(game, same_robot):
+@pytest.mark.parametrize("change", ["reload", "appid", "environment"])
+async def test_timeout_only_notifies_original_identity(game, change):
     plugin, service = game
     plugin.timeout = 0.02
     start = (await command_panel(plugin.game_status, service))["rg2:load"]
     await plugin.button_load(message(service, start))
     (timeout,) = plugin.timeout_tasks.values()
     route = service.routes["A"]
-    route.rebind(route.appid if same_robot else "different")
+    if change == "environment":
+        route.sandbox = True
+    route.rebind("different" if change == "appid" else route.appid)
     await asyncio.wait_for(timeout, 1)
     assert not plugin.group_games
     assert [(c["appid"], c["target"]) for c in service.calls] == (
-        [("APP-1", "G")] if same_robot else []
+        [("APP-1", "G")] if change == "reload" else []
     )
 
 
@@ -433,7 +445,7 @@ async def test_other_group_text_failure_does_not_send_a_second_reply(game, failu
     plugin, service = game
     event = native_event(None, "chat-1", "room-X", platform="telegram")
     del event.bot
-    await plugin._send_group_text(event, "another-room", "不应发送")
+    await plugin._send_group_text(event, GameGroup("another-room"), "不应发送")
     event.send.assert_not_awaited()
     event.send.side_effect = failure
     await plugin.ai_start_game(event)
@@ -464,3 +476,56 @@ async def test_onebot_and_ai_text_paths(game):
         ("APP-1", "G"),
     ]
     assert "第2膛" in service.calls[-1]["content"]
+
+
+async def test_concurrent_clicks_finish_source_checks_before_consuming_turn(
+    game, monkeypatch
+):
+    plugin, office = game
+    shoot = (await command_panel(plugin.load_bullets, office))["rg2:shoot"]
+    first, second = message(office, shoot), message(office, shoot)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    validate = office.ref_from_event
+
+    async def hold_first(binding):
+        if binding == first.get_extra("qqoffice_source"):
+            entered.set()
+            await release.wait()
+        return await validate(binding)
+
+    monkeypatch.setattr(office, "ref_from_event", hold_first)
+    task = asyncio.create_task(plugin.button_shoot(first))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        await plugin.button_shoot(second)
+        assert panel(second)["rg2:shoot"].action.data["turn"] == 1
+    finally:
+        release.set()
+        await task
+    first.send.assert_not_awaited()
+    assert next(iter(plugin.group_games.values()))["shot_count"] == 1
+
+
+@pytest.mark.parametrize("change", ["replaced", "revoked", "unknown"])
+async def test_timeout_acquires_current_group_service_once(game, change):
+    plugin, office = game
+    plugin.timeout = 0.01
+    await command_panel(plugin.load_bullets, office)
+    (task,) = plugin.timeout_tasks.values()
+    send = AsyncMock(return_value={})
+    if change == "revoked":
+        del plugin.context.handles["qq-group"]
+    else:
+        if change == "unknown":
+            send.side_effect = TimeoutError("发送结果未知")
+        plugin.context.handles["qq-group"] = SimpleNamespace(send=send)
+    await asyncio.wait_for(task, 1)
+    assert not plugin.group_games and not office.calls
+    if change == "revoked":
+        send.assert_not_awaited()
+    else:
+        send.assert_awaited_once()
+        binding, target, text = send.await_args.args
+        assert binding == office.routes["A"].instance_binding() and target == "G"
+        assert "游戏已自动结束" in text

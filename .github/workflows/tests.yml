@@ -27,13 +27,9 @@ concurrency:
 
 jobs:
   tests:
-    name: Pytest (Python 3.12, AstrBot ${{ matrix.astrbot }})
+    name: Pytest (Python 3.12, AstrBot 4.30.4)
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        astrbot: ["4.30.0", "4.30.3"]
     defaults:
       run:
         working-directory: astrbot_plugin_rg2
@@ -47,7 +43,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: piexian/astrbot_plugin_qqoffice_expand
-          ref: 829edce4597ae692d6125897d7ca33c96df80e33
+          ref: d24fca6895625ef52ec7d3ca529f373f2c6aa5ae
           path: astrbot_plugin_qqoffice_expand
 
       - name: 检出独立 QQ V2 适配器
@@ -65,7 +61,7 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          pip install "astrbot==${{ matrix.astrbot }}" pyyaml pytest pytest-asyncio -r ../astrbot_plugin_qq_official_v2adapter/requirements.txt
+          pip install "astrbot==4.30.4" pyyaml pytest pytest-asyncio -r ../astrbot_plugin_qq_official_v2adapter/requirements.txt
 
       # 测试用裸 async def，需要 pytest-asyncio 的 auto 模式。
       - name: 运行单元测试

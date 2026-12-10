@@ -190,6 +190,10 @@ async def exercise(host, peer, config, case):
         "astrbot_plugin_rg2",
         "astrbot_plugin_qq_official_v2adapter",
     }, installed
+    status_service = await host.star_context.service.require(
+        "piexian/astrbot_plugin_rg2", "rg2-status", timeout=0
+    )
+    assert (await status_service.get_status())["qqoffice_available"] is False
     adapter = host.star_context.get_platform_inst(config["id"])
     key = adapter.identity.settings_key
     settings = adapter.owner.store
@@ -230,14 +234,16 @@ async def exercise(host, peer, config, case):
     token = shoot["action"]["data"]
     assert shoot["action"]["type"] == 1 and token.startswith(BUTTON_CALLBACK_PREFIX)
     if case == "ws-reject-load":
-        # 将被拒面板的回合与补发后的游戏状态对照，检查是否重新开局。
-        rg2 = host.star_context.get_registered_star("astrbot_plugin_rg2").star_cls
-        (group,) = rg2.group_games
+        peer.reject_keyboard = False
+        before = len(outbox)
+        status = group_command("status", "/左轮 状态", ACTOR)
+        await process(host, dispatch, 3, "GROUP_AT_MESSAGE_CREATE", status)
+        (current,) = outbox[before:]
+        (row,) = current["keyboard"]["content"]["rows"]
+        (shot,) = [b for b in row["buttons"] if b["id"] == "rg2:shoot"]
         _, opening = decode_button_callback(token)
-        assert (
-            group.group_id == GROUP and rg2._qq_round_ids[group] == opening["round_id"]
-        )
-        assert rg2.group_games[group]["shot_count"] == opening["turn"] == 0
+        _, after = decode_button_callback(shot["action"]["data"])
+        assert after == opening and after["group_id"] == GROUP and after["turn"] == 0
         return
 
     panel_id = peer.last_message_id

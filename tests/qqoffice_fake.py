@@ -1,7 +1,8 @@
-"""原生消息事件和 QQ 扩展身份视图的测试夹具。"""
+"""原生 QQ 群事件、已签发的引用和异步服务夹具。"""
 
 from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.message_components import ButtonInteraction, Plain
@@ -11,8 +12,11 @@ from astrbot.api.platform import (
     MessageType,
     PlatformMetadata,
 )
+from astrbot.api.star import ServiceUnavailableError
 
-from astrbot_plugin_rg2.main import QQOFFICE_PLUGIN, RevolverGunPlugin
+from astrbot_plugin_rg2.main import RevolverGunPlugin
+
+QQOFFICE_ID = "piexian/astrbot_plugin_qqoffice_expand"
 
 
 def native_event(
@@ -26,6 +30,8 @@ def native_event(
     text="",
     button=None,
     appid=None,
+    source=None,
+    role="member",
 ):
     message = AstrBotMessage()
     message.type = (
@@ -38,6 +44,10 @@ def native_event(
     message.message_id = "NATIVE"
     message.raw_message = NS(group_openid=group if scene == "group" else None)
     if button is None:
+        message.raw_message.author = NS(member_openid=member)
+        message.raw_message.raw_data = {
+            "author": {"member_openid": member, "member_role": role}
+        }
         message.message = [Plain(text)]
     else:
         message.raw_message.scene = scene
@@ -55,116 +65,167 @@ def native_event(
         message.group_id or member,
     )
     event.bot = bot
+    if source is not None:
+        event.set_extra("qqoffice_source", source)
     event.send = AsyncMock(return_value=None)
     return event
 
 
 class FakeRoute:
-    def __init__(self, platform_id, appid):
+    def __init__(self, platform_id, appid, platform, sandbox):
         self.platform_id = platform_id
         self.appid = appid
+        self.platform = platform
+        self.sandbox = sandbox
+        self.generation = 0
         self.reload()
 
+    def meta(self):
+        return PlatformMetadata(self.platform, "test", self.platform_id)
+
+    def get_client(self):
+        return self.client
+
     def reload(self):
-        self.client = NS(http=NS(is_sandbox=False))
+        self.generation += 1
+        self.client = NS(http=NS(is_sandbox=self.sandbox))
+        self.issued = {}
 
     def rebind(self, appid):
         self.appid = appid
         self.reload()
 
-    def get_client(self):
-        return self.client
+    def instance_binding(self):
+        return {
+            "kind": "instance",
+            "platform_id": self.platform_id,
+            "appid": self.appid,
+            "environment": "sandbox" if self.sandbox else "production",
+        }
+
+    def event(self, *, group="G", platform=None, **kwargs):
+        binding = {
+            **self.instance_binding(),
+            "kind": "event",
+            "generation": self.generation,
+            "source_id": uuid4().hex,
+        }
+        self.issued[binding["source_id"]] = binding.copy()
+        return native_event(
+            self.client,
+            self.platform_id,
+            group,
+            platform=platform or self.platform,
+            appid=self.appid,
+            source=binding,
+            **kwargs,
+        )
+
+    def check_event(self, binding):
+        issued = self.issued.get(binding.get("source_id"))
+        if (
+            type(binding.get("generation")) is not int
+            or issued is None
+            or binding != issued
+        ):
+            raise ValueError("事件引用未签发、已过期或被改动")
 
 
 class FakeGroupAPI:
-    def __init__(self, view):
-        self.view = view
+    def __init__(self, office):
+        self.office = office
 
-    async def send(self, openid, content):
-        self.view.record("group.send", target=openid, content=content)
-
-    async def mute_member(self, openid, member_openid, expire_at):
-        self.view.record(
-            "group.mute_member",
-            target=openid,
-            member_openid=member_openid,
-            expire_at=expire_at,
+    async def send(
+        self,
+        binding,
+        openid,
+        content,
+        *,
+        msg_id=None,
+        event_id=None,
+        msg_seq=None,
+        extra=None,
+    ):
+        route = self.office.routes[binding["platform_id"]]
+        if binding != route.instance_binding():
+            raise ValueError("实例身份已变更")
+        self.office.calls.append(
+            {
+                "kind": "group.send",
+                "binding": binding.copy(),
+                "appid": route.appid,
+                "target": openid,
+                "content": content,
+            }
         )
+        return {}
 
-
-class FakeView:
-    def __init__(self, service, route, *, client=None):
-        self.service = service
-        self.platform_id = route.platform_id
-        self.appid = route.appid
-        self.client = client
-        self.group = FakeGroupAPI(self)
-
-    @property
-    def robot_key(self):
-        route = self.service.routes[self.platform_id]
-        if route.appid != self.appid or (
-            self.client is not None and self.client is not route.client
-        ):
-            raise RuntimeError("机器人身份或事件来源已变更")
-        return NS(appid=self.appid, environment="production")
-
-    def prefix(self):
-        return self.robot_key.appid + "@production"
-
-    def record(self, kind, **fields):
-        self.service.calls.append(
-            {"kind": kind, "appid": self.robot_key.appid, **fields}
+    async def mute_member(self, binding, openid, member_openid, expire_at):
+        route = self.office.routes[binding["platform_id"]]
+        route.check_event(binding)
+        self.office.calls.append(
+            {
+                "kind": "group.mute_member",
+                "binding": binding.copy(),
+                "appid": route.appid,
+                "target": openid,
+                "member_openid": member_openid,
+                "expire_at": expire_at,
+            }
         )
+        return {}
 
 
-class FakeProviderStar:
-    def __init__(self, service):
-        self.service = service
-
-    def get_service(self, api_version=1):
-        assert type(api_version) is int and api_version == 1
-        return self.service
-
-
-class FakeQQOfficeService:
-    def __init__(self, platform_id="qq_official", appid="APP-1"):
-        self.state = "ready"
+class QQOfficeFixture:
+    def __init__(
+        self,
+        platform_id="qq_official",
+        appid="APP-1",
+        *,
+        platform="qq_official",
+        sandbox=False,
+    ):
         self.routes = {}
         self.calls = []
-        self.add_route(platform_id, appid)
+        self.group = FakeGroupAPI(self)
+        self.add_route(platform_id, appid, platform=platform, sandbox=sandbox)
 
-    def add_route(self, platform_id, appid):
-        route = FakeRoute(platform_id, appid)
+    def add_route(self, platform_id, appid, *, platform="qq_official", sandbox=False):
+        route = FakeRoute(platform_id, appid, platform, sandbox)
         self.routes[platform_id] = route
         return route
 
-    def get_status(self):
-        return {"state": self.state, "ready": self.state == "ready", "reason": None}
+    async def ref_from_event(self, binding):
+        self.routes[binding["platform_id"]].check_event(binding)
+        return None
 
-    def instance(self, platform_id):
-        return FakeView(self, self.routes[platform_id])
-
-    def for_event(self, event):
-        route = self.routes[event.get_platform_id()]
-        if event.bot is not route.client:
-            raise RuntimeError("事件来源已过期")
-        return FakeView(self, route, client=event.bot)
+    async def bind_instance(self, platform_id):
+        return self.routes[platform_id].instance_binding()
 
 
-def make_context(service):
-    meta = NS(
-        name=QQOFFICE_PLUGIN,
-        activated=True,
-        star_cls=FakeProviderStar(service),
-        version="0.3.0",
-    )
-    registry = {QQOFFICE_PLUGIN: meta} if service else {}
+def make_context(office=None):
+    handles = {"qq-office": office, "qq-group": office.group} if office else {}
+    metadata = [NS(plugin_id=QQOFFICE_ID, activated=True)] if office else []
+
+    def probe(plugin_id, service_id):
+        assert plugin_id == QQOFFICE_ID
+        return service_id in handles
+
+    async def require(plugin_id, service_id, *, timeout):
+        assert timeout == 0
+        if not probe(plugin_id, service_id):
+            raise ServiceUnavailableError(service_id)
+        return handles[service_id]
+
     return NS(
-        get_registered_star=registry.get,
-        registry=registry,
+        service=NS(
+            probe=Mock(side_effect=probe), require=AsyncMock(side_effect=require)
+        ),
+        handles=handles,
+        metadata=metadata,
+        get_all_stars=lambda: metadata,
         add_llm_tools=lambda *_: None,
-        get_platform_inst=(service.routes if service else {}).get,
+        get_platform_inst=(office.routes if office else {}).get,
     )
 
 
@@ -172,11 +233,9 @@ def make_plugin(tmp_path, monkeypatch, context=None):
     monkeypatch.setattr(
         "astrbot_plugin_rg2.main.StarTools.get_data_dir", lambda name: tmp_path
     )
-    return RevolverGunPlugin(context or make_context(None), {})
+    return RevolverGunPlugin(context or make_context(), {})
 
 
-def make_bound_plugin(tmp_path, monkeypatch, appid="APP-1", platform_id="A"):
-    service = FakeQQOfficeService(platform_id, appid)
-    plugin = make_plugin(tmp_path, monkeypatch, make_context(service))
-    assert plugin._try_bind_qqoffice()
-    return plugin, service
+def make_native_plugin(tmp_path, monkeypatch, **route):
+    office = QQOfficeFixture(**route)
+    return make_plugin(tmp_path, monkeypatch, make_context(office)), office

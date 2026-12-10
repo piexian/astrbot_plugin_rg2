@@ -1,4 +1,3 @@
-import asyncio
 from astrbot.api import FunctionTool, logger
 from astrbot.api.event import AstrMessageEvent
 from typing import Optional
@@ -104,44 +103,12 @@ FLEXIBLE USAGE: Trust your judgment - if user seems to want any of these actions
             if action not in ["start", "join", "status"]:
                 return f"PARAM_ERROR: Invalid action '{action}'. Must be 'start', 'join', or 'status'"
 
-            gate = getattr(self.plugin, "_qq_gate", None)
-            if gate and (reason := gate(event)):
-                return f"PLATFORM_LIMIT: {reason}"
-
-            # 获取对应的插件方法
-            method_map = {
-                "start": "ai_start_game",
-                "join": "ai_join_game",
-                "status": "ai_check_status",
-            }
-
-            method_name = method_map[action]
-            if not hasattr(self.plugin, method_name):
-                return f"SYSTEM_ERROR: Plugin method '{method_name}' unavailable"
-
-            # 获取配置的延迟时间（默认5秒）作为超时时间
-            timeout = getattr(self.plugin, "ai_trigger_delay", 5)
-
-            # 在插件中注册等待事件
-            if hasattr(self.plugin, "_register_ai_trigger"):
-                registered_id = self.plugin._register_ai_trigger(action, event)
-                return f"TRIGGER_QUEUED: {action} action queued as {registered_id}, delay={timeout}s"
-            else:
-                # 回退到固定延迟方式
-                await asyncio.sleep(timeout)
-                await self._execute_action(action, event)
-                return f"TRIGGER_SUCCESS: {action} action executed (fallback delay={timeout}s)"
+            trigger, hint = await self.plugin._register_ai_trigger(action, event)
+            if trigger is None:
+                return f"PLATFORM_LIMIT: {hint}"
+            return f"TRIGGER_QUEUED: {action} action queued as {trigger}, delay={self.plugin.ai_trigger_delay}s"
 
         except Exception as e:
             error_msg = f"RevolverGameTool.{action} trigger failed"
             logger.error(f"{error_msg}: {e}")
             return f"SYSTEM_ERROR: Failed to trigger {action} action"
-
-    async def _execute_action(self, action: str, event: AstrMessageEvent):
-        """执行具体的游戏操作"""
-        if action == "start":
-            await self.plugin.ai_start_game(event, None)  # None表示随机装填
-        elif action == "join":
-            await self.plugin.ai_join_game(event)
-        elif action == "status":
-            await self.plugin.ai_check_status(event)
