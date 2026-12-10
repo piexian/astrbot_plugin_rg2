@@ -29,6 +29,10 @@ MUTE = f"/v2/groups/{GROUP}/restrict_chat_setting"
 class QQPeer:
     def __init__(self):
         self.calls = defaultdict(list)
+        self.click_acks = {
+            ("PUT", "/interactions/click"),
+            ("PUT", "/interactions/second"),
+        }
         self.reject_keyboard = False
         self.last_message_id = None
         self.mute_received_at = None
@@ -82,7 +86,7 @@ class QQPeer:
             return web.json_response({"id": self.last_message_id})
         if route == ("POST", MUTE):
             return web.Response(status=204)
-        if route in (("PUT", "/interactions/click"), ("PUT", "/interactions/second")):
+        if route in self.click_acks:
             return web.json_response({})
         raise web.HTTPNotFound(text=f"未配置的 QQ 请求：{route}")
 
@@ -230,10 +234,8 @@ async def check_webhook_reloads(host, peer, dispatch, event):
 
         before = len(outbox)
         await plugin._execute_ai_trigger(trigger)
-        assert (
-            await plugin._ban_user(event, event.get_sender_id(), is_bannable=True) == 0
-        )
-        assert plugin._last_ban_error == "no_source"
+        (denied,) = [reply async for reply in plugin.shoot(event)]
+        assert "来源" in denied.get_plain_text()
         assert not plugin.ai_trigger_queue and not peer.calls["POST", MUTE]
         assert len(outbox) == before
         assert [game["shot_count"] for game in plugin.group_games.values()] == [0]
@@ -244,6 +246,66 @@ async def check_webhook_reloads(host, peer, dispatch, event):
         assert status["generation"] == adapter.identity.generation
         (reply,) = outbox[before:]
         assert reply["msg_id"] == command["id"] and "当前弹膛" in plain_text(reply)
+
+
+def click_payload(click_id, member, button, panel_id):
+    return {
+        "id": click_id,
+        "application_id": APP_ID,
+        "type": 11,
+        "scene": "group",
+        "group_openid": GROUP,
+        "group_member_openid": member,
+        "data": {
+            "type": 11,
+            "resolved": {
+                "button_id": button["id"],
+                "button_data": button["action"]["data"],
+                "message_id": panel_id,
+            },
+        },
+    }
+
+
+async def check_downed_clicks(host, peer, dispatch):
+    """中弹后，同一张新面板只允许仍能行动的玩家推进游戏。"""
+    outbox = peer.calls["POST", MESSAGES]
+    mutes = peer.calls["POST", MUTE]
+    plugin = host.star_context.get_registered_star("astrbot_plugin_rg2").star_cls
+
+    async def click(card, action, actor, click_id, seq):
+        panel_id, body = card
+        (row,) = body["keyboard"]["content"]["rows"]
+        (button,) = [b for b in row["buttons"] if b["id"] == action]
+        payload = click_payload(click_id, actor, button, panel_id)
+        peer.click_acks.add(("PUT", f"/interactions/{click_id}"))
+        before = len(outbox)
+        await process(host, dispatch, seq, "INTERACTION_CREATE", payload)
+        (reply,) = outbox[before:]
+        assert reply["event_id"] == f"gateway-{seq}"
+        assert peer.calls["PUT", f"/interactions/{click_id}"] == [{"code": 0}]
+        return peer.last_message_id, reply
+
+    other = "other-player"
+    opening = peer.last_message_id, outbox[-1]
+    idle = await click(opening, "rg2:shoot", ACTOR, "hit", 3)
+    assert_one_mute(peer)
+    assert not plugin.group_games
+
+    _, denied = await click(idle, "rg2:load", ACTOR, "down-start", 4)
+    assert "哀嚎" in plain_text(denied) and not plugin.group_games and len(mutes) == 1
+    playing = await click(idle, "rg2:load", other, "other-start", 5)
+    (group,) = plugin.group_games
+    timer = plugin.timeout_tasks[group]
+    _, denied = await click(playing, "rg2:shoot", ACTOR, "down-shoot", 6)
+    assert "哀嚎" in plain_text(denied) and len(mutes) == 1
+    assert plugin.group_games[group]["shot_count"] == 0
+    assert plugin.group_games[group]["chambers"] == [True]
+    assert plugin.timeout_tasks[group] is timer
+
+    await click(playing, "rg2:shoot", other, "other-shoot", 7)
+    assert [body["members"][0]["member_openid"] for body in mutes] == [ACTOR, other]
+    assert not plugin.group_games
 
 
 async def exercise(host, peer, config, case):
@@ -289,6 +351,9 @@ async def exercise(host, peer, config, case):
     opening = await process(host, dispatch, 2, "GROUP_AT_MESSAGE_CREATE", command)
     assert all(body.get("msg_id") == "load" for body in outbox), outbox
     assert not peer.calls["POST", MUTE]
+    if case == "ws-downed":
+        await check_downed_clicks(host, peer, dispatch)
+        return
     if case in ("ws-no-interaction", "webhook-text"):
         (plain,) = outbox
         assert "1 弹膛" in plain_text(plain)
@@ -341,16 +406,7 @@ async def exercise(host, peer, config, case):
 
     panel_id = peer.last_message_id
     peer.reject_keyboard = case == "ws-reject-reply"
-    resolved = {"button_id": shoot["id"], "button_data": token, "message_id": panel_id}
-    payload = {
-        "id": "click",
-        "application_id": APP_ID,
-        "type": 11,
-        "scene": "group",
-        "group_openid": GROUP,
-        "group_member_openid": ACTOR,
-        "data": {"type": 11, "resolved": resolved},
-    }
+    payload = click_payload("click", ACTOR, shoot, panel_id)
     click = await receive(host, dispatch, 3, "INTERACTION_CREATE", payload)
     clicks = [click]
     actors = {"gateway-3": ACTOR}
@@ -414,12 +470,9 @@ async def run(case):
                     for route, bodies in peer.calls.items()
                     if route[0] != "GET" and bodies
                 }
-                assert writes <= {
-                    ("POST", MESSAGES),
-                    ("POST", MUTE),
-                    ("PUT", "/interactions/click"),
-                    ("PUT", "/interactions/second"),
-                }, writes
+                assert (
+                    writes <= {("POST", MESSAGES), ("POST", MUTE)} | peer.click_acks
+                ), writes
                 assert not peer.calls["GET", MUTE]
             finally:
                 await host.stop()
