@@ -32,6 +32,13 @@ def make_event(
     )
 
 
+async def play_one_shot(plugin, event):
+    plugin.chamber_count = plugin.fixed_bullet_count = 1
+    await collect_replies(plugin.load_bullets, event)
+    replies = await collect_replies(plugin.shoot, event)
+    return "\n".join(reply.get_plain_text() for reply in replies)
+
+
 def test_get_group_id_returns_str(tmp_path, monkeypatch):
     plugin = make_plugin(tmp_path, monkeypatch)
     assert plugin._get_group_id(make_event(group_id=123)) == "123"
@@ -63,8 +70,7 @@ async def test_get_group_role_qqofficial(tmp_path, monkeypatch):
 async def test_ban_user_qqofficial(tmp_path, monkeypatch):
     plugin, svc = make_native_plugin(tmp_path, monkeypatch)
     event = make_event(platform="qq_official", group_id="GID", sender="MID", svc=svc)
-    duration = await plugin._ban_user(event, "MID", is_bannable=True)
-    assert duration > 0
+    assert "🔇 禁言" in await play_one_shot(plugin, event)
     mutes = [c for c in svc.calls if c["kind"] == "group.mute_member"]
     assert mutes and mutes[0]["target"] == "GID" and mutes[0]["member_openid"] == "MID"
     assert mutes[0]["appid"] == "APP-1"  # 来源机器人身份
@@ -81,14 +87,11 @@ async def test_ban_user_qqofficial_permission_hint(tmp_path, monkeypatch):
     event = make_event(platform="qq_official", group_id="GID", sender="MID", svc=svc)
     mute = AsyncMock(side_effect=RuntimeError("机器人不是群管理员"))
     monkeypatch.setattr(svc.group, "mute_member", mute)
-    assert await plugin._ban_user(event, "MID", is_bannable=True) == 0
-    assert plugin._last_ban_error == "bot_admin"
-    assert "机器人需要群管理员权限" in plugin._format_ban_failure()
+    assert "机器人需要群管理员权限" in await play_one_shot(plugin, event)
 
     mute.side_effect = RuntimeError("只能操作普通成员，不能操作群主，管理员")
-    assert await plugin._ban_user(event, "MID", is_bannable=True) == 0
-    assert plugin._last_ban_error == "target_immune"
-    assert "免疫" in plugin._format_ban_failure()
+    assert "免疫" in await play_one_shot(plugin, event)
+    assert mute.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -96,10 +99,13 @@ async def test_ban_user_qqofficial_stale_source(tmp_path, monkeypatch):
     """来源核验失败（适配器重载）：禁言失败并提示，不换机器人重试。"""
     plugin, svc = make_native_plugin(tmp_path, monkeypatch)
     event = make_event(platform="qq_official", group_id="GID", sender="MID", svc=svc)
+    await collect_replies(plugin.load_bullets, event)
     svc.routes["qq_official"].reload()  # client 对象更换 → 事件来源过期
-    assert await plugin._ban_user(event, "MID", is_bannable=True) == 0
-    assert plugin._last_ban_error == "no_source"
-    assert "来源" in plugin._format_ban_failure()
+    (denied,) = await collect_replies(plugin.shoot, event)
+    assert "来源" in denied.get_plain_text()
+    (game,) = plugin.group_games.values()
+    assert game["shot_count"] == 0
+    await plugin.terminate()
     assert svc.calls == []
 
 
@@ -108,9 +114,8 @@ async def test_ban_user_qqofficial_svc_missing(tmp_path, monkeypatch):
     """中台未绑定时官机禁言直接失败并提示安装。"""
     plugin = make_plugin(tmp_path, monkeypatch)
     event = make_event(platform="qq_official", group_id="GID", sender="MID")
-    assert await plugin._ban_user(event, "MID", is_bannable=True) == 0
-    assert plugin._last_ban_error == "svc_missing"
-    assert "qqoffice_expand" in plugin._format_ban_failure()
+    (denied,) = await collect_replies(plugin.shoot, event)
+    assert "qqoffice_expand" in denied.get_plain_text()
 
 
 @pytest.mark.parametrize(
@@ -135,16 +140,27 @@ async def test_ai_tool_reports_builtin_expand_state(
 
 
 @pytest.mark.asyncio
-async def test_ban_user_onebot_unchanged(tmp_path, monkeypatch):
+async def test_onebot_downed_player_belongs_to_the_receiving_account(
+    tmp_path, monkeypatch
+):
     plugin = make_plugin(tmp_path, monkeypatch)
-    bot = SimpleNamespace(set_group_ban=AsyncMock())
+    bot = SimpleNamespace(
+        get_group_member_info=AsyncMock(return_value={"role": "member"}),
+        set_group_ban=AsyncMock(),
+    )
     event = make_event(group_id=123, sender=456)
     event.bot = bot
-    duration = await plugin._ban_user(event, "456", is_bannable=True)
-    assert duration > 0
+    assert "🔇 禁言" in await play_one_shot(plugin, event)
     kwargs = bot.set_group_ban.call_args.kwargs
     assert kwargs["group_id"] == 123  # OneBot 调用点转回 int
     assert kwargs["user_id"] == 456
+    (denied,) = await collect_replies(plugin.load_bullets, event)
+    assert "哀嚎" in denied.get_plain_text()
+    other = make_event(group_id=123, sender=456)
+    other.message_obj.self_id = "8765"
+    other.bot = bot
+    assert "🔇 禁言" in await play_one_shot(plugin, other)
+    assert bot.set_group_ban.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -243,7 +259,6 @@ async def test_builtin_entries_require_the_current_event(
             assert (await RevolverGameTool(plugin).run(event, action)).startswith(
                 "PLATFORM_LIMIT:"
             )
-        assert await plugin._ban_user(event, "U", is_bannable=True) == 0
         assert game["shot_count"] == 0 and len(plugin.group_games) == 1
         assert plugin.group_misfire == {"G": True} and not plugin.config_file.exists()
         assert not plugin.ai_trigger_queue and not office.calls
@@ -313,7 +328,14 @@ async def test_unconfirmed_builtin_mute_is_not_reported_or_replayed(
             "G",
             "U",
         )
-        assert not plugin.group_games and not office.calls
+        assert not plugin.group_games
+        assert office.calls == [
+            {
+                "kind": "group.get_mute",
+                "target": "G",
+                "binding": event.get_extra("qqoffice_source"),
+            }
+        ]
     finally:
         await plugin.terminate()
 
@@ -424,10 +446,8 @@ async def test_v2_wrong_source_never_queues_plays_or_mutes(v2_game, fault):
         expected = "qq-native 服务不可用"
     assert expected in reason and "qqoffice_expand" not in reason
     assert not await plugin._is_group_admin(event)
-    assert await plugin._ban_user(event, event.get_sender_id(), is_bannable=True) == 0
-    assert plugin._last_ban_error == (
-        "v2_svc_missing" if fault == "no_service" else "no_source"
-    )
+    (denied,) = await collect_replies(plugin.shoot, event)
+    assert denied.get_plain_text() == reason
     plugin.group_misfire[event.get_group_id()] = True
     plugin.misfire_prob = 1
     replies = [r.get_plain_text() async for r in plugin.on_group_message(event)]
@@ -464,22 +484,51 @@ async def test_v2_timeout_text_stays_on_original_generation(v2_game, changed):
 
 
 @pytest.mark.parametrize(
-    "fault", ["management_disabled", "request_deadline", "gateway_timeout"]
+    "fault",
+    [
+        "management_disabled",
+        "request_deadline",
+        "gateway_timeout",
+        "observed",
+        "other_member",
+    ],
 )
 async def test_v2_mute_failure_reports_reason_without_retry(v2_game, fault):
     plugin, source = v2_game
     disabled = fault == "management_disabled"
     v2 = source(management_writes=not disabled)
-    if fault == "request_deadline":
-        v2.exchange.side_effect = v2.error(
-            fault, "mute deadline", phase="result_unknown"
-        )
-    elif fault == "gateway_timeout":
-        v2.exchange.return_value = (504, b"", {})
+    sent_member = {}
+
+    async def exchange(method, url, **kwargs):
+        assert url.endswith("/v2/groups/group-openid/restrict_chat_setting")
+        if method == "GET":
+            members = []
+            if fault in ("observed", "other_member"):
+                member = (
+                    sent_member["member_openid"]
+                    if fault == "observed"
+                    else "another-member"
+                )
+                members.append(
+                    {
+                        "member_openid": member,
+                        "mute_expire_at": sent_member["mute_expire_at"],
+                    }
+                )
+            return 200, json.dumps({"members": members}).encode(), {}
+        assert method == "POST"
+        sent_member.update(kwargs["json_body"]["members"][0])
+        if fault == "request_deadline":
+            raise v2.error(fault, "mute deadline", phase="result_unknown")
+        return 504, b"", {}
+
+    v2.exchange.side_effect = exchange
     event = v2.message()
     assert not [r async for r in plugin.load_bullets(event)]
     replies = [r.get_plain_text() async for r in plugin.shoot(event)]
     reason = "没有启用群管理写入" if disabled else "没有收到禁言确认"
+    if fault == "observed":
+        reason = "群内该成员的禁言期限与本次一致"
     assert reason in replies[0] and "🔇" not in replies[0]
     v2.native.set_group_restrict_chat_setting.assert_awaited_once()
     operations = v2.ledger.recent(v2.adapter.identity.robot)
@@ -488,7 +537,7 @@ async def test_v2_mute_failure_reports_reason_without_retry(v2_game, fault):
         v2.native.extension_status.assert_not_awaited()
         assert not operations
     else:
-        v2.exchange.assert_awaited_once()
+        assert [call.args[0] for call in v2.exchange.await_args_list] == ["POST", "GET"]
         (operation,) = operations
         assert (operation["kind"], operation["state"]) == (
             "group_restrict_chat",

@@ -23,6 +23,7 @@ def copy_plugin(source, destination, *patterns):
     "case",
     [
         "ws-buttons",
+        "ws-downed",
         "ws-reject-load",
         "ws-reject-reply",
         "ws-no-interaction",

@@ -1,17 +1,19 @@
 """独立 QQ V2 的群事件来源和原生服务调用。"""
 
 from dataclasses import dataclass, field
+from functools import partial
 from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 from astrbot.api.star import Context, ServiceUnavailableError
 
+from .downed import MuteWindow, MuteWriter
 from .qq_official import (
     GameGroup,
+    check_unknown_mute,
     is_qq_group,
     is_qq_v2,
-    mute_expires_at,
     v2_event_data,
 )
 
@@ -100,28 +102,30 @@ async def checked_event_source(
     return native, source
 
 
-async def mute_member(
+async def prepare_mute(
     context: Context,
     event: AstrMessageEvent,
-    group: GameGroup | None,
+    group: GameGroup,
     member: str,
-    duration: int,
     expected: V2Source | None,
-) -> str | None:
-    """禁言事件的原始成员，返回失败原因或 None。"""
+) -> MuteWriter | str:
     try:
         native, source = await checked_event_source(context, event, expected)
     except ServiceUnavailableError:
         return "v2_svc_missing"
     except InvalidSource:
         return "no_source"
-    if member != source.member or (group is not None and group != source.group):
+    if member != source.member or group != source.group:
         return "no_source"
+    return partial(_mute_member, native, source)
+
+
+async def _mute_member(native, source: V2Source, window: MuteWindow) -> str | None:
     members = [
         {
             "op": "add",
             "member_openid": source.member,
-            "mute_expire_at": mute_expires_at(duration),
+            "mute_expire_at": window.expires_at.isoformat(),
         }
     ]
     try:
@@ -130,46 +134,57 @@ async def mute_member(
         )
     except ServiceUnavailableError:
         return "v2_svc_missing"
+    except PermissionError:
+        return "bot_admin"
     except Exception as exc:
         code = getattr(exc, "code", None)
         phase = getattr(exc, "phase", None)
-        if isinstance(exc, TimeoutError) or phase in ("result_unknown", "partial"):
-            operation_id = getattr(exc, "operation_id", None)
-            if operation_id:
-                try:
-                    receipt = await native.extension_status(source.ref, operation_id)
-                except Exception:
-                    logger.warning("QQ V2 禁言结果未知，无法查询原操作记录")
-                else:
-                    if (
-                        isinstance(receipt, dict)
-                        and receipt.get("op_id") == operation_id
-                        and receipt.get("kind") == "group_restrict_chat"
-                        and receipt.get("state") == "succeeded"
-                    ):
+        if phase not in ("result_unknown", "partial"):
+            if code in (
+                "invalid_ref",
+                "stale_source",
+                "stale_generation",
+                "stale_owner",
+                "identity_mismatch",
+            ):
+                return "no_source"
+            if code == "management_disabled":
+                return "management_disabled"
+            if phase in ("rejected", "not_sent"):
+                message = str(exc)
+                if "机器人不是群管理员" in message or (
+                    "机器人" in message and "权限" in message
+                ):
+                    return "bot_admin"
+                if any(word in message for word in ("群主", "管理员", "普通成员")):
+                    return "target_immune"
+                return "mute_failed"
+        operation_id = getattr(exc, "operation_id", None)
+        if operation_id:
+            try:
+                receipt = await native.extension_status(source.ref, operation_id)
+            except Exception as error:
+                logger.warning(f"无法查询 QQ V2 原禁言记录：{type(error).__name__}")
+            else:
+                if (
+                    isinstance(receipt, dict)
+                    and receipt.get("op_id") == operation_id
+                    and receipt.get("kind") == "group_restrict_chat"
+                ):
+                    if receipt.get("state") == "succeeded":
                         return None
-            return "mute_unknown"
-        if code in (
-            "invalid_ref",
-            "stale_source",
-            "stale_generation",
-            "stale_owner",
-            "identity_mismatch",
-        ):
-            return "no_source"
-        if code == "management_disabled":
-            return "management_disabled"
-        if phase not in ("rejected", "not_sent"):
-            return "mute_unknown"
-        message = str(exc)
-        if "机器人不是群管理员" in message or (
-            "机器人" in message and "权限" in message
-        ):
-            return "bot_admin"
-        if any(word in message for word in ("群主", "管理员", "普通成员")):
-            return "target_immune"
-        return "mute_failed"
-    return None if result is None or isinstance(result, dict) else "mute_unknown"
+                    if receipt.get("state") in ("rejected", "not_sent"):
+                        return "mute_failed"
+    else:
+        if result is None or isinstance(result, dict):
+            return None
+    return await check_unknown_mute(
+        lambda: native.get_group_restrict_chat_setting(
+            source.ref, source.group.group_id
+        ),
+        source.member,
+        window.expires_at,
+    )
 
 
 async def send_group_notice(context: Context, source: V2Source, text: str) -> None:

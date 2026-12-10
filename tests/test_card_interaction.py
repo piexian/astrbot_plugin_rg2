@@ -88,7 +88,7 @@ async def test_old_idle_and_previous_game_buttons_cannot_restart_or_shoot(game):
     assert next(iter(plugin.group_games.values()))["shot_count"] == 0
 
     for _ in range(2):
-        assert await results(plugin.shoot, message(service))
+        assert await results(plugin.shoot, message(service, member="previous-shooter"))
     assert not plugin.group_games
     await plugin.button_load(duplicate)
     duplicate.send.assert_not_awaited()
@@ -229,7 +229,6 @@ async def test_non_group_qq_never_plays_or_mutes(game, scene):
         (denied,) = await results(handler, event)
         assert "仅限群聊" in denied.chain[0].text
     assert await results(plugin.on_group_message, event) == []
-    assert await plugin._ban_user(event, "U", is_bannable=True) == 0
     await plugin.ai_start_game(event)
     idle = (await command_panel(plugin.game_status, service))["rg2:load"]
     await plugin.button_load(message(service, idle, scene=scene))
@@ -247,7 +246,7 @@ async def test_dependency_notice_uses_only_the_current_native_click(
     plugin, service = game
     old_round = (await command_panel(plugin.load_bullets, service))["rg2:shoot"]
     for _ in range(2):
-        await results(plugin.shoot, message(service))
+        await results(plugin.shoot, message(service, member="previous-shooter"))
     calls_before = list(service.calls)
     running = await command_panel(plugin.load_bullets, service)
     button = running["rg2:shoot"]

@@ -1,9 +1,11 @@
 """游戏会话来源与 QQ 官机原生按钮。"""
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
-from astrbot.api import AstrBotConfig
+from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import ActionRow, Button
 from astrbot.api.platform import MessageType
@@ -42,10 +44,29 @@ class GameGroup:
         }
 
 
-def mute_expires_at(duration: int) -> str:
-    return (datetime.now(UTC) + timedelta(seconds=duration)).isoformat(
-        timespec="seconds"
-    )
+async def check_unknown_mute(
+    read_settings: Callable[[], Awaitable[dict]], member: str, expires_at: datetime
+) -> str:
+    """只核对本次请求的成员和期限，名单不能证明写请求成功。"""
+    try:
+        # 可选复核不应拖延游戏回复。
+        async with asyncio.timeout(1.0):
+            settings = await read_settings()
+    except Exception as exc:
+        logger.warning(f"无法核对 QQ 群成员禁言，不再查询：{type(exc).__name__}")
+        return "mute_unknown"
+    members = settings.get("members") if isinstance(settings, dict) else None
+    if isinstance(members, list):
+        for row in members:
+            if not isinstance(row, dict) or row.get("member_openid") != member:
+                continue
+            try:
+                observed = datetime.fromisoformat(row["mute_expire_at"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if observed == expires_at and observed > datetime.now(UTC):
+                return "mute_observed"
+    return "mute_unknown"
 
 
 def uses_qqoffice(event: AstrMessageEvent) -> bool:

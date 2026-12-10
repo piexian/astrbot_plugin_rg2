@@ -34,6 +34,8 @@ def native_event(
     role="member",
 ):
     message = AstrBotMessage()
+    if platform == "aiocqhttp":
+        message.self_id = "4321"
     message.type = (
         MessageType.GROUP_MESSAGE
         if scene in ("group", "guild")
@@ -159,6 +161,13 @@ class FakeGroupAPI:
             }
         )
         return {}
+
+    async def get_mute(self, binding, openid):
+        self.office.routes[binding["platform_id"]].check_event(binding)
+        self.office.calls.append(
+            {"kind": "group.get_mute", "target": openid, "binding": binding.copy()}
+        )
+        return {"members": []}
 
     async def mute_member(self, binding, openid, member_openid, expire_at):
         route = self.office.routes[binding["platform_id"]]

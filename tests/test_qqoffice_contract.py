@@ -46,15 +46,18 @@ async def exercise_services(host, peer):
     assert len(outbox) == before and not restrictions
     peer.fail_mute = True
     await chat.run(await chat.click_event(shoot, 13))
-    assert len(restrictions) == 1 and "确认" in outbox[-1]["markdown"]["content"]
+    assert "没有收到禁言确认" in outbox[-1]["markdown"]["content"]
+    await chat.command("/装填", 14, "clicker")
+    assert "哀嚎" in outbox[-1]["content"] and not outbox[-1].get("keyboard")
+    assert len(restrictions) == 1 and len(peer.calls[chat.appid, "GET", MUTE]) == 1
     peer.fail_mute = False
 
     plugin = metadata.star_cls
     plugin.timeout = 1.5
     for seq, next_appid, fail in (
-        (14, chat.appid, False),
-        (15, chat.appid, True),
-        (16, "271828", False),
+        (15, chat.appid, False),
+        (16, chat.appid, True),
+        (17, "271828", False),
     ):
         previous = chat.appid
         peer.fail_notice = fail
