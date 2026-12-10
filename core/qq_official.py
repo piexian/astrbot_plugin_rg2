@@ -1,11 +1,13 @@
 """游戏会话来源与 QQ 官机原生按钮。"""
 
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
-from astrbot.api import AstrBotConfig, logger
+from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import ActionRow, Button
 from astrbot.api.platform import MessageType
+from astrbot.api.star import Context
 from botpy.errors import ForbiddenError, ServerError
 
 # botpy 只保留错误文案，V2 则保留 QQ 的业务错误码。
@@ -40,6 +42,12 @@ class GameGroup:
         }
 
 
+def mute_expires_at(duration: int) -> str:
+    return (datetime.now(UTC) + timedelta(seconds=duration)).isoformat(
+        timespec="seconds"
+    )
+
+
 def uses_qqoffice(event: AstrMessageEvent) -> bool:
     return event.get_platform_name() in ("qq_official", "qq_official_webhook")
 
@@ -48,21 +56,28 @@ def is_qq_v2(event: AstrMessageEvent) -> bool:
     return event.get_platform_name() in ("qq_official_v2", "qq_official_v2_webhook")
 
 
-def supports_game_buttons(event: AstrMessageEvent) -> bool:
-    platform = event.get_platform_name()
-    if platform not in ("qq_official", "qq_official_v2"):
+def supports_game_buttons(event: AstrMessageEvent, context: Context) -> bool:
+    if event.get_platform_name() == "qq_official_v2":
+        platform = context.get_platform_inst(event.get_platform_id())
+        return (
+            platform is not None and platform.config.get("intent_interaction") is True
+        )
+    return _builtin_game_buttons(event)
+
+
+def _builtin_game_buttons(event: AstrMessageEvent) -> bool:
+    if event.get_platform_name() != "qq_official":
         return False
-    client = getattr(event, "bot", None)
-    source = (
-        getattr(client, "identity", None) if platform == "qq_official_v2" else client
-    )
-    intents = getattr(source, "intents", None)
+    intents = getattr(getattr(event, "bot", None), "intents", None)
     return type(intents) is not int or bool(intents & (1 << 26))
 
 
 class GameButtonFilter(filter.CustomFilter):
     def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
-        return supports_game_buttons(event)
+        # V2 的互动意图和事件来源由持有 Context 的处理器核对。
+        return event.get_platform_name() == "qq_official_v2" or _builtin_game_buttons(
+            event
+        )
 
 
 def v2_event_data(event: AstrMessageEvent) -> dict:
@@ -80,21 +95,34 @@ def is_qq_group(event: AstrMessageEvent) -> bool:
         route = getattr(event, "route", None)
         data = v2_event_data(event)
         if (
-            getattr(route, "scene", None) != "group"
+            not isinstance(raw, dict)
+            or raw.get("op") != 0
+            or getattr(route, "scene", None) != "group"
             or route.target != group_id
+            or not isinstance(group_id, str)
             or data.get("group_openid") != group_id
         ):
             return False
         kind = raw.get("t")
-        if kind == "INTERACTION_CREATE" and data.get("scene") == "group":
+        if event.get_button_interaction() is not None:
+            if (
+                kind != "INTERACTION_CREATE"
+                or data.get("scene") != "group"
+                or data.get("type") != 11
+            ):
+                return False
             member = data.get("group_member_openid")
-        elif kind in ("GROUP_AT_MESSAGE_CREATE", "GROUP_MESSAGE_CREATE"):
+        elif kind in (
+            "GROUP_AT_MESSAGE_CREATE",
+            "GROUP_MESSAGE_CREATE",
+        ) and not raw.get("derived_from_interaction"):
             author = data.get("author")
             member = author.get("member_openid") if isinstance(author, dict) else None
         else:
             return False
         return bool(
-            member
+            isinstance(member, str)
+            and member
             and member == event.get_sender_id()
             and getattr(route, "user", None) in (None, member)
         )
@@ -103,35 +131,6 @@ def is_qq_group(event: AstrMessageEvent) -> bool:
         and group_id == getattr(raw, "group_openid", None)
         and getattr(raw, "scene", "group") == "group"
     )
-
-
-def bound_v2_group(event: AstrMessageEvent, adapter) -> GameGroup | None:
-    """核对事件客户端与当前平台实例的代次，再取原群和机器人身份。"""
-    if adapter is None or not is_qq_group(event):
-        return None
-    try:
-        event.bot.check()
-        identity = event.bot.identity
-        robot = identity.robot
-        if (
-            adapter.meta().name != event.get_platform_name()
-            or identity.platform_id != event.get_platform_id()
-            or not identity.generation
-            or event.qq is not event.bot.qq
-            or identity != adapter.get_client().identity
-            or robot != event.route.robot
-            or v2_event_data(event).get("application_id", robot.appid) != robot.appid
-        ):
-            return None
-        return GameGroup(
-            event.route.target,
-            identity.platform_id,
-            robot.appid,
-            robot.environment == "sandbox",
-        )
-    except (RuntimeError, AttributeError) as exc:
-        logger.warning(f"无法绑定 QQ V2 群事件: {exc}")
-        return None
 
 
 def panel_rejected(event: AstrMessageEvent, exc: Exception) -> bool:

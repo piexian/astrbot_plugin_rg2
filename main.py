@@ -3,7 +3,9 @@ import datetime
 import json
 import os
 import random
+from functools import partial
 from uuid import uuid4
+from weakref import ref
 
 import yaml
 
@@ -13,17 +15,17 @@ from astrbot.api.message_components import Plain
 from astrbot.api.platform import MessageType
 from astrbot.api.star import Context, ServiceUnavailableError, Star, StarTools
 
+from .core import qq_v2
 from .core.qq_official import (
     GameButtonFilter,
     GameGroup,
-    bound_v2_group,
     build_panel_row,
     is_qq_group,
     is_qq_v2,
+    mute_expires_at,
     panel_rejected,
     supports_game_buttons,
     uses_qqoffice,
-    v2_event_data,
 )
 from .core.qqoffice import (
     QQOFFICE_ID,
@@ -149,37 +151,38 @@ class RevolverGunPlugin(Star):
             "qqoffice_available": qqoffice_available(self.context),
         }
 
-    async def _qq_gate(self, event: AstrMessageEvent) -> str | None:
-        if not (uses_qqoffice(event) or is_qq_v2(event)):
-            return None
-        _, hint = await self._game_target(event)
-        return hint or None
-
     async def _game_target(
         self, event: AstrMessageEvent
     ) -> tuple[GameGroup | None, str]:
+        group, _, hint = await self._resolve_target(event)
+        return group, hint
+
+    async def _resolve_target(
+        self, event: AstrMessageEvent, expected_v2: qq_v2.V2Source | None = None
+    ) -> tuple[GameGroup | None, qq_v2.V2Source | None, str]:
         group_id = self._get_group_id(event)
         if not group_id:
-            return None, "❌ 仅限群聊使用"
-        if is_qq_v2(event):
-            group = self._v2_group(event)
-            if group is None:
-                return None, "❌ 无法确认 QQ V2 群消息的机器人来源，请重新发送指令。"
-            return group, ""
+            return None, None, "❌ 仅限群聊使用"
+        if is_qq_v2(event) or expected_v2 is not None:
+            try:
+                _, source = await qq_v2.checked_event_source(
+                    self.context, event, expected_v2
+                )
+            except ServiceUnavailableError:
+                return None, None, qq_v2.UNAVAILABLE_HINT
+            except qq_v2.InvalidSource:
+                return None, None, qq_v2.INVALID_SOURCE_HINT
+            return source.group, source, ""
         if not uses_qqoffice(event):
-            return GameGroup(group_id), ""
+            return GameGroup(group_id), None, ""
         try:
             group, _ = await checked_event_source(self.context, event)
         except ServiceUnavailableError:
-            return None, unavailable_hint(self.context)
+            return None, None, unavailable_hint(self.context)
         except Exception as exc:
             logger.warning(f"核对 QQ 群来源失败: {exc}")
-            return None, "❌ 无法确认 QQ 群消息的机器人来源，请重新发送指令。"
-        return group, ""
-
-    def _v2_group(self, event: AstrMessageEvent) -> GameGroup | None:
-        adapter = self.context.get_platform_inst(event.get_platform_id())
-        return bound_v2_group(event, adapter)
+            return None, None, "❌ 无法确认 QQ 群消息的机器人来源，请重新发送指令。"
+        return group, None, ""
 
     def _panel_data(self, group: GameGroup) -> dict:
         round_id = self._qq_round_ids.get(group, self._instance_id)
@@ -188,7 +191,7 @@ class RevolverGunPlugin(Star):
     async def _send_panel(
         self, event: AstrMessageEvent, group: GameGroup, text: str
     ) -> bool:
-        if not supports_game_buttons(event) or not group.platform_id:
+        if not supports_game_buttons(event, self.context) or not group.platform_id:
             return False
         event.stop_event()
         game = self.group_games.get(group)
@@ -232,16 +235,10 @@ class RevolverGunPlugin(Star):
         interaction = event.get_button_interaction()
         if interaction is None or interaction.action_id != action:
             return
-        if not supports_game_buttons(event) or not is_qq_group(event):
+        if not supports_game_buttons(event, self.context) or not is_qq_group(event):
             return
         event.stop_event()
-        member = event.get_sender_id()
-        if (
-            is_qq_v2(event)
-            and event.message_obj.raw_message.get("t") != "INTERACTION_CREATE"
-        ):
-            return
-        group, hint = await self._game_target(event)
+        group, v2_source, hint = await self._resolve_target(event)
         if self._closed:
             return
         if group is None:
@@ -268,11 +265,15 @@ class RevolverGunPlugin(Star):
             return
         if action == "rg2:load":
             msgs = await self._do_load_game(
-                event, group, self._get_user_name(event), None
+                event, group, self._get_user_name(event), None, v2_source=v2_source
             )
         elif action == "rg2:shoot":
             msgs = await self._do_shoot_game(
-                event, group, self._get_user_name(event), member
+                event,
+                group,
+                self._get_user_name(event),
+                event.get_sender_id(),
+                v2_source=v2_source,
             )
         else:
             msgs = [self._do_status(group)]
@@ -324,7 +325,12 @@ class RevolverGunPlugin(Star):
         """
         return event.get_sender_name() or "玩家"
 
-    async def _get_group_role(self, event: AstrMessageEvent, user_id: str) -> str:
+    async def _get_group_role(
+        self,
+        event: AstrMessageEvent,
+        user_id: str,
+        v2_source: qq_v2.V2Source | None = None,
+    ) -> str:
         """查询用户在群内的角色
 
         Returns:
@@ -335,15 +341,10 @@ class RevolverGunPlugin(Star):
             if not group_id:
                 return ""
             # QQ 官机：群消息原始 payload 的 author.member_role 直接带角色
-            if is_qq_v2(event):
-                if self._v2_group(event) is None or user_id != event.get_sender_id():
-                    return ""
-                if event.message_obj.raw_message.get("t") == "INTERACTION_CREATE":
-                    return ""
-                author = v2_event_data(event).get("author")
-                if isinstance(author, dict) and author.get("member_openid") == user_id:
-                    return str(author.get("member_role") or "").lower()
-                return ""
+            if is_qq_v2(event) or v2_source is not None:
+                if v2_source is None:
+                    _, v2_source = await qq_v2.checked_event_source(self.context, event)
+                return v2_source.role if user_id == v2_source.member else ""
             if uses_qqoffice(event):
                 raw = getattr(event.message_obj, "raw_message", None)
                 if user_id != event.get_sender_id():
@@ -365,11 +366,15 @@ class RevolverGunPlugin(Star):
             logger.error(f"获取群角色失败: {e}")
             return ""
 
-    async def _is_group_admin(self, event: AstrMessageEvent) -> bool:
+    async def _is_group_admin(
+        self, event: AstrMessageEvent, v2_source: qq_v2.V2Source | None = None
+    ) -> bool:
         """检查发送者是否是群主/管理员或 Bot 超管"""
         try:
-            if is_qq_v2(event) and self._v2_group(event) is None:
-                return False
+            if is_qq_v2(event) or v2_source is not None:
+                if v2_source is None:
+                    _, v2_source = await qq_v2.checked_event_source(self.context, event)
+                return event.is_admin() or v2_source.role in ("owner", "admin")
             if event.is_admin():
                 return True
             return await self._get_group_role(event, event.get_sender_id()) in (
@@ -529,12 +534,17 @@ class RevolverGunPlugin(Star):
             task.cancel()
         self.group_games.pop(group, None)
 
-    async def _is_user_bannable(self, event: AstrMessageEvent, user_id: str) -> bool:
+    async def _is_user_bannable(
+        self,
+        event: AstrMessageEvent,
+        user_id: str,
+        v2_source: qq_v2.V2Source | None = None,
+    ) -> bool:
         """检查用户是否可以被禁言（群主/管理员免疫）
 
         无法判断角色时（接口缺失/异常）默认可以禁言，避免游戏卡住。
         """
-        role = await self._get_group_role(event, user_id)
+        role = await self._get_group_role(event, user_id, v2_source)
         if role in ("owner", "admin"):
             logger.info(f"用户 {user_id} 是{role}，跳过禁言")
             return False
@@ -573,6 +583,7 @@ class RevolverGunPlugin(Star):
         *,
         is_bannable: bool | None = None,
         expected_group: GameGroup | None = None,
+        v2_source: qq_v2.V2Source | None = None,
     ) -> int:
         """禁言用户
 
@@ -592,7 +603,7 @@ class RevolverGunPlugin(Star):
             return 0
 
         if is_bannable is None:
-            is_bannable = await self._is_user_bannable(event, user_id)
+            is_bannable = await self._is_user_bannable(event, user_id, v2_source)
         if not is_bannable:
             user_name = self._get_user_name(event)
             logger.info(f"⏭️ 用户 {user_name}({user_id}) 是管理员/群主，跳过禁言")
@@ -602,54 +613,43 @@ class RevolverGunPlugin(Star):
         formatted_duration = self._format_ban_duration(duration)
         self._last_ban_error = ""
 
-        v2 = is_qq_v2(event)
-        if v2 or uses_qqoffice(event):
-            if v2:
-                if self._v2_group(event) is None or user_id != event.get_sender_id():
-                    self._last_ban_error = "no_source"
-                    return 0
-            else:
-                try:
-                    group, binding = await checked_event_source(self.context, event)
-                    if (
-                        user_id != event.get_sender_id()
-                        or group.group_id != group_id
-                        or (expected_group is not None and group != expected_group)
-                    ):
-                        raise ValueError("禁言目标与本次事件不符")
-                    api = await self.context.service.require(
-                        QQOFFICE_ID, "qq-group", timeout=0
-                    )
-                except ServiceUnavailableError:
-                    self._last_ban_error = "svc_missing"
-                    return 0
-                except Exception as exc:
-                    logger.warning(f"核对 QQ 禁言来源失败: {exc}")
-                    self._last_ban_error = "no_source"
-                    return 0
+        if is_qq_v2(event) or v2_source is not None:
+            reason = await qq_v2.mute_member(
+                self.context, event, expected_group, user_id, duration, v2_source
+            )
+            if reason:
+                self._last_ban_error = reason
+                return 0
+            return duration
+
+        if uses_qqoffice(event):
+            try:
+                group, binding = await checked_event_source(self.context, event)
+                if (
+                    user_id != event.get_sender_id()
+                    or group.group_id != group_id
+                    or (expected_group is not None and group != expected_group)
+                ):
+                    raise ValueError("禁言目标与本次事件不符")
+                api = await self.context.service.require(
+                    QQOFFICE_ID, "qq-group", timeout=0
+                )
+            except ServiceUnavailableError:
+                self._last_ban_error = "svc_missing"
+                return 0
+            except Exception as exc:
+                logger.warning(f"核对 QQ 禁言来源失败: {exc}")
+                self._last_ban_error = "no_source"
+                return 0
             try:
                 logger.info(f"🎯 正在禁言用户 {user_id}，时长 {formatted_duration}")
-                expire = (
-                    datetime.datetime.now(datetime.timezone.utc)
-                    + datetime.timedelta(seconds=duration)
-                ).isoformat(timespec="seconds")
-                if v2:
-                    await event.qq.set_group_restrict_chat_setting(
-                        group_id,
-                        [
-                            {
-                                "op": "add",
-                                "member_openid": user_id,
-                                "mute_expire_at": expire,
-                            }
-                        ],
-                    )
-                else:
-                    response = await api.mute_member(binding, group_id, user_id, expire)
-                    if not isinstance(response, dict):
-                        logger.warning("QQ 群服务未返回禁言确认，不再重试")
-                        self._last_ban_error = "mute_unknown"
-                        return 0
+                response = await api.mute_member(
+                    binding, group_id, user_id, mute_expires_at(duration)
+                )
+                if not isinstance(response, dict):
+                    logger.warning("QQ 群服务未返回禁言确认，不再重试")
+                    self._last_ban_error = "mute_unknown"
+                    return 0
                 logger.info(
                     f"✅ 用户 {user_id} 在群 {group_id} 被禁言 {formatted_duration}"
                 )
@@ -658,21 +658,19 @@ class RevolverGunPlugin(Star):
                 logger.error(f"QQ 官机禁言请求异常: {e}", exc_info=True)
                 # 区分失败原因：机器人没权限 / 对方是群主管理员（免疫）
                 err = str(e)
-                if v2 and getattr(e, "code", None) == "management_disabled":
-                    self._last_ban_error = "management_disabled"
-                elif isinstance(e, ServiceUnavailableError):
+                if isinstance(e, ServiceUnavailableError):
                     self._last_ban_error = "svc_missing"
                 elif (
                     isinstance(e, TimeoutError)
                     or getattr(e, "phase", None) == "result_unknown"
-                    or (not v2 and getattr(e, "status", None) is not None)
+                    or getattr(e, "status", None) is not None
                 ):
                     self._last_ban_error = "mute_unknown"
                 elif "机器人不是群管理员" in err or ("机器人" in err and "权限" in err):
                     self._last_ban_error = "bot_admin"
                 elif "群主" in err or "管理员" in err or "普通成员" in err:
                     self._last_ban_error = "target_immune"
-                elif not v2 and not isinstance(getattr(e, "code", None), int):
+                elif not isinstance(getattr(e, "code", None), int):
                     self._last_ban_error = "mute_unknown"
                 else:
                     self._last_ban_error = ""
@@ -710,6 +708,8 @@ class RevolverGunPlugin(Star):
             return "⚠️ 没有收到禁言确认，未重复禁言。"
         if self._last_ban_error == "management_disabled":
             return "⚠️ 禁言失败！QQ V2 适配器没有启用群管理写入。"
+        if self._last_ban_error == "v2_svc_missing":
+            return f"⚠️ 禁言失败！{qq_v2.UNAVAILABLE_HINT}"
         if self._last_ban_error == "svc_missing":
             return "⚠️ 禁言失败！（qqoffice_expand 群服务不可用）"
         if self._last_ban_error == "no_source":
@@ -721,16 +721,24 @@ class RevolverGunPlugin(Star):
         return "⚠️ 禁言失败！"
 
     async def _send_group_text(
-        self, event: AstrMessageEvent, group: GameGroup, text: str
+        self,
+        event: AstrMessageEvent,
+        group: GameGroup,
+        text: str,
+        v2_source: qq_v2.V2Source | None = None,
     ) -> None:
         """用本局的来源发送群通知，不更换机器人重试。"""
         group_id = group.group_id
         try:
-            if is_qq_v2(event):
-                if self._v2_group(event) != group:
-                    logger.warning("QQ V2 群来源已变更，跳过群通知")
+            if v2_source is not None or is_qq_v2(event):
+                if (
+                    v2_source is None
+                    or v2_source.group != group
+                    or qq_v2.event_source(self.context, event) != v2_source
+                ):
+                    logger.warning("QQ V2 群通知与本局的来源不符，跳过发送")
                     return
-                await event.qq.send("group", group_id, text, markdown=False)
+                await qq_v2.send_group_notice(self.context, v2_source, text)
                 return
             if uses_qqoffice(event):
                 if (
@@ -769,6 +777,7 @@ class RevolverGunPlugin(Star):
         user_name: str,
         requested: int | None,
         ai_mode: bool = False,
+        v2_source: qq_v2.V2Source | None = None,
     ) -> list[str]:
         """执行装填流程，返回应回复的消息列表。"""
         self._init_group(group.group_id)
@@ -784,7 +793,7 @@ class RevolverGunPlugin(Star):
                 bullet_count = requested
 
         if bullet_count is not None:
-            if not await self._is_group_admin(event):
+            if not await self._is_group_admin(event, v2_source):
                 return [
                     f"😏 {user_name}，你又不是管理才不听你的！\n💡 请使用 /装填 进行随机装填"
                 ]
@@ -802,7 +811,7 @@ class RevolverGunPlugin(Star):
             "start_time": datetime.datetime.now(),
             "shot_count": 0,
         }
-        self._start_timeout(event, group)
+        self._start_timeout(event, group, v2_source)
         logger.info(
             f"{'AI: ' if ai_mode else ''}用户 {user_name} 在群 {group.group_id} 装填 {bullet_count} 发子弹"
         )
@@ -834,6 +843,7 @@ class RevolverGunPlugin(Star):
         user_name: str,
         user_id: str,
         ai_mode: bool = False,
+        v2_source: qq_v2.V2Source | None = None,
     ) -> list[str]:
         """执行开枪流程，返回应回复的消息列表。"""
         group_id = group.group_id
@@ -853,13 +863,13 @@ class RevolverGunPlugin(Star):
         if ended:
             self._cleanup_game(group)
         else:
-            self._start_timeout(event, group)
+            self._start_timeout(event, group, v2_source)
 
         prefix = "AI: " if ai_mode else ""
         msgs: list[str] = []
 
         if hit:
-            is_bannable = await self._is_user_bannable(event, user_id)
+            is_bannable = await self._is_user_bannable(event, user_id, v2_source)
             if not is_bannable:
                 logger.info(
                     f"⏭️ {prefix}用户 {user_name}({user_id}) 是管理员/群主，免疫中弹"
@@ -869,7 +879,11 @@ class RevolverGunPlugin(Star):
                 )
             else:
                 ban_duration = await self._ban_user(
-                    event, user_id, is_bannable=is_bannable, expected_group=group
+                    event,
+                    user_id,
+                    is_bannable=is_bannable,
+                    expected_group=group,
+                    v2_source=v2_source,
                 )
                 if ban_duration > 0:
                     ban_msg = f"🔇 禁言 {self._format_ban_duration(ban_duration)}"
@@ -919,18 +933,26 @@ class RevolverGunPlugin(Star):
     async def _do_misfire(
         self,
         event: AstrMessageEvent,
-        group_id: str,
+        group: GameGroup,
         user_name: str,
-        user_id: int,
+        user_id: str,
+        v2_source: qq_v2.V2Source | None = None,
     ) -> str:
         """执行随机走火，返回回复文案。"""
-        is_bannable = await self._is_user_bannable(event, user_id)
+        group_id = group.group_id
+        is_bannable = await self._is_user_bannable(event, user_id, v2_source)
         if not is_bannable:
             logger.info(
                 f"⏭️ 群 {group_id} 用户 {user_name}({user_id}) 是管理员/群主，免疫随机走火"
             )
             return f"💥 手枪走火！\n😱 {user_name} 不幸中弹！\n⚠️ 管理员/群主免疫！"
-        ban_duration = await self._ban_user(event, user_id, is_bannable=is_bannable)
+        ban_duration = await self._ban_user(
+            event,
+            user_id,
+            is_bannable=is_bannable,
+            expected_group=group,
+            v2_source=v2_source,
+        )
         if ban_duration > 0:
             ban_msg = f"🔇 禁言 {self._format_ban_duration(ban_duration)}！"
         else:
@@ -953,14 +975,14 @@ class RevolverGunPlugin(Star):
         指定数量则装填固定子弹（仅限管理员）
         """
         try:
-            group, hint = await self._game_target(event)
+            group, v2_source, hint = await self._resolve_target(event)
             if group is None:
                 yield event.plain_result(hint).use_markdown(False)
                 return
             user_name = self._get_user_name(event)
             requested = self._parse_bullet_count(event.message_str or "")
             msgs = await self._do_load_game(
-                event, group, user_name, requested, ai_mode=False
+                event, group, user_name, requested, v2_source=v2_source
             )
             if await self._send_panel(event, group, "\n".join(msgs)):
                 return
@@ -978,14 +1000,14 @@ class RevolverGunPlugin(Star):
         参与当前游戏的射击，可能中弹或空弹
         """
         try:
-            group, hint = await self._game_target(event)
+            group, v2_source, hint = await self._resolve_target(event)
             if group is None:
                 yield event.plain_result(hint).use_markdown(False)
                 return
             user_name = self._get_user_name(event)
             user_id = event.get_sender_id()
             for msg in await self._do_shoot_game(
-                event, group, user_name, user_id, ai_mode=False
+                event, group, user_name, user_id, v2_source=v2_source
             ):
                 yield event.plain_result(msg).use_markdown(False)
         except Exception as e:
@@ -1063,17 +1085,14 @@ class RevolverGunPlugin(Star):
         开启后群聊中每条消息都有概率触发随机走火
         """
         try:
-            hint = await self._qq_gate(event)
-            if hint:
+            group, v2_source, hint = await self._resolve_target(event)
+            if group is None:
                 yield event.plain_result(hint).use_markdown(False)
                 return
-            group_id = self._get_group_id(event)
-            if not group_id:
-                yield event.plain_result("❌ 仅限群聊使用")
-                return
+            group_id = group.group_id
 
             # 检查群管理员权限
-            if not await self._is_group_admin(event):
+            if not await self._is_group_admin(event, v2_source):
                 user_name = self._get_user_name(event)
                 yield event.plain_result(
                     f"😏 {user_name}，你又不是管理才不听你的！"
@@ -1097,17 +1116,14 @@ class RevolverGunPlugin(Star):
         关闭随机走火功能
         """
         try:
-            hint = await self._qq_gate(event)
-            if hint:
+            group, v2_source, hint = await self._resolve_target(event)
+            if group is None:
                 yield event.plain_result(hint).use_markdown(False)
                 return
-            group_id = self._get_group_id(event)
-            if not group_id:
-                yield event.plain_result("❌ 仅限群聊使用")
-                return
+            group_id = group.group_id
 
             # 检查群管理员权限
-            if not await self._is_group_admin(event):
+            if not await self._is_group_admin(event, v2_source):
                 user_name = self._get_user_name(event)
                 yield event.plain_result(
                     f"😏 {user_name}，你又不是管理才不听你的！"
@@ -1134,27 +1150,36 @@ class RevolverGunPlugin(Star):
         try:
             group_id = self._get_group_id(event)
             if group_id and self._check_misfire(group_id):
-                hint = await self._qq_gate(event)
-                if hint:
+                group, v2_source, hint = await self._resolve_target(event)
+                if group is None:
                     yield event.plain_result(hint).use_markdown(False)
                     return
                 user_name = self._get_user_name(event)
                 user_id = event.get_sender_id()
                 yield event.plain_result(
-                    await self._do_misfire(event, group_id, user_name, user_id)
+                    await self._do_misfire(event, group, user_name, user_id, v2_source)
                 ).use_markdown(False)
         except Exception as e:
             logger.error(f"随机走火监听失败: {e}")
 
     # ========== 辅助功能 ==========
 
-    def _start_timeout(self, event: AstrMessageEvent, group: GameGroup):
+    def _start_timeout(
+        self,
+        event: AstrMessageEvent,
+        group: GameGroup,
+        v2_source: qq_v2.V2Source | None,
+    ):
         """超时任务固定本局所属的群和机器人身份。"""
         group_id = group.group_id
         if previous := self.timeout_tasks.get(group):
             previous.cancel()
 
-        # 创建新的超时任务
+        if v2_source is not None:
+            send_notice = partial(qq_v2.send_group_notice, self.context, v2_source)
+        else:
+            send_notice = partial(self._send_group_text, event, group)
+
         async def timeout_check():
             try:
                 await asyncio.sleep(self.timeout)
@@ -1164,10 +1189,8 @@ class RevolverGunPlugin(Star):
                     # 发送超时通知（跨平台）
                     try:
                         timeout_msg = self.text_manager.get_text("timeout")
-                        await self._send_group_text(
-                            event,
-                            group,
-                            f"⏰ {timeout_msg}\n⏱️ {self.timeout} 秒无人操作\n🏁 游戏已自动结束",
+                        await send_notice(
+                            f"⏰ {timeout_msg}\n⏱️ {self.timeout} 秒无人操作\n🏁 游戏已自动结束"
                         )
                     except Exception as e:
                         logger.error(f"发送超时通知失败: {e}")
@@ -1192,15 +1215,22 @@ class RevolverGunPlugin(Star):
         self, action: str, event: AstrMessageEvent
     ) -> tuple[str | None, str]:
         """核验消息来源后把 AI 操作加入队列。"""
-        if hint := await self._qq_gate(event):
-            return None, hint
+        v2_source = None
+        if uses_qqoffice(event) or is_qq_v2(event):
+            _, v2_source, hint = await self._resolve_target(event)
+            if hint:
+                return None, hint
         self.ai_trigger_counter += 1
         unique_id = f"trigger_{self.ai_trigger_counter}_{event.get_sender_id()}"
+
+        def discard_unsent(_):
+            self.ai_trigger_queue.pop(unique_id, None)
 
         logger.info(f"AI trigger registered: {unique_id}, action={action}")
         self.ai_trigger_queue[unique_id] = {
             "action": action,
-            "event": event,
+            "event_ref": ref(event, discard_unsent),
+            "v2_source": v2_source,
             "timestamp": datetime.datetime.now(),
         }
 
@@ -1225,13 +1255,14 @@ class RevolverGunPlugin(Star):
         Args:
             unique_id: 唯一标识符
         """
-        if unique_id not in self.ai_trigger_queue:
+        trigger_data = self.ai_trigger_queue.pop(unique_id, None)
+        if trigger_data is None:
             return
-
-        trigger_data = self.ai_trigger_queue.pop(unique_id)
-
+        event = trigger_data["event_ref"]()
+        if event is None:
+            return
         action = trigger_data["action"]
-        event = trigger_data["event"]
+        v2_source = trigger_data["v2_source"]
         if (
             "qq_origin" in trigger_data
             and self._ai_qq_origin(event) != trigger_data["qq_origin"]
@@ -1246,82 +1277,69 @@ class RevolverGunPlugin(Star):
             )
 
             if action == "start":
-                await self.ai_start_game(event, None)
+                await self.ai_start_game(event, expected_v2=v2_source)
             elif action == "join":
-                await self.ai_join_game(event)
+                await self.ai_join_game(event, expected_v2=v2_source)
             elif action == "status":
-                await self.ai_check_status(event)
+                await self.ai_check_status(event, expected_v2=v2_source)
 
         except Exception as e:
             logger.error(f"AI trigger execution failed: {e}")
 
-    @filter.on_decorating_result(priority=5)
-    async def _on_decorating_result(self, event: AstrMessageEvent):
-        """消息装饰钩子 - 标记AI消息即将发送
-
-        Args:
-            event: 消息事件对象
-        """
-        try:
-            # 只记录有AI触发器待处理，但不执行
-            if self.ai_trigger_queue:
-                logger.info(
-                    f"Decorating result, {len(self.ai_trigger_queue)} triggers pending"
-                )
-        except Exception as e:
-            logger.error(f"Decorating result hook failed: {e}")
-
     @filter.after_message_sent(priority=10)
     async def _on_message_sent(self, event: AstrMessageEvent):
-        """消息发送后钩子 - 执行待处理的AI触发器
-
-        Args:
-            event: 消息事件对象
-        """
+        """只在原消息得到回复后执行该事件排队的操作。"""
+        pending = [
+            key
+            for key, job in self.ai_trigger_queue.copy().items()
+            if job["event_ref"]() is event and not job.get("scheduled")
+        ]
+        if not pending:
+            return
+        for key in pending:
+            self.ai_trigger_queue[key]["scheduled"] = True
         try:
-            # 执行最早的待处理触发器
-            if self.ai_trigger_queue:
-                # 获取最早的触发器
-                oldest_id = min(
-                    self.ai_trigger_queue.keys(),
-                    key=lambda k: self.ai_trigger_queue[k]["timestamp"],
-                )
-
-                logger.info(f"Message sent, executing AI trigger: {oldest_id}")
-
-                # 使用配置的延迟时间
-                delay = self.ai_trigger_delay
-                logger.info(f"Waiting {delay}s before executing")
-                await asyncio.sleep(delay)
-                await self._execute_ai_trigger(oldest_id)
-
-        except Exception as e:
-            logger.error(f"Message sent hook failed: {e}")
+            await asyncio.sleep(self.ai_trigger_delay)
+            for key in pending:
+                await self._execute_ai_trigger(key)
+        finally:
+            for key in pending:
+                self.ai_trigger_queue.pop(key, None)
 
     # ========== AI工具调用方法 ==========
 
-    async def ai_start_game(self, event: AstrMessageEvent, bullets: int | None = None):
+    async def ai_start_game(
+        self,
+        event: AstrMessageEvent,
+        bullets: int | None = None,
+        *,
+        expected_v2: qq_v2.V2Source | None = None,
+    ):
         """AI启动游戏 - 供 AI 工具调用"""
-        group, hint = await self._game_target(event)
+        group, v2_source, hint = await self._resolve_target(event, expected_v2)
         if group is None:
             logger.warning(hint)
             return
         try:
             user_name = self._get_user_name(event)
             msgs = await self._do_load_game(
-                event, group, user_name, bullets, ai_mode=True
+                event, group, user_name, bullets, ai_mode=True, v2_source=v2_source
             )
             if await self._send_panel(event, group, "\n".join(msgs)):
                 return
             for msg in msgs:
-                await self._send_group_text(event, group, msg)
+                await self._send_group_text(event, group, msg, v2_source)
         except Exception as e:
             logger.error(f"AI启动游戏失败: {e}")
-            await self._send_group_text(event, group, "❌ 游戏启动失败，请重试")
+            await self._send_group_text(
+                event, group, "❌ 游戏启动失败，请重试", v2_source
+            )
 
-    async def ai_join_game(self, event: AstrMessageEvent):
+    async def ai_join_game(
+        self, event: AstrMessageEvent, *, expected_v2: qq_v2.V2Source | None = None
+    ):
         """AI参与游戏 - 供 AI 工具调用"""
-        group, hint = await self._game_target(event)
+        group, v2_source, hint = await self._resolve_target(event, expected_v2)
         if group is None:
             logger.warning(hint)
             return
@@ -1329,24 +1347,26 @@ class RevolverGunPlugin(Star):
             user_name = self._get_user_name(event)
             user_id = event.get_sender_id()
             for msg in await self._do_shoot_game(
-                event, group, user_name, user_id, ai_mode=True
+                event, group, user_name, user_id, ai_mode=True, v2_source=v2_source
             ):
-                await self._send_group_text(event, group, msg)
+                await self._send_group_text(event, group, msg, v2_source)
         except Exception as e:
             logger.error(f"AI参与游戏失败: {e}")
-            await self._send_group_text(event, group, "❌ 操作失败，请重试")
+            await self._send_group_text(event, group, "❌ 操作失败，请重试", v2_source)
 
-    async def ai_check_status(self, event: AstrMessageEvent):
+    async def ai_check_status(
+        self, event: AstrMessageEvent, *, expected_v2: qq_v2.V2Source | None = None
+    ):
         """AI查询游戏状态 - 供 AI 工具调用"""
-        group, hint = await self._game_target(event)
+        group, v2_source, hint = await self._resolve_target(event, expected_v2)
         if group is None:
             logger.warning(hint)
             return
         try:
-            await self._send_group_text(event, group, self._do_status(group))
+            await self._send_group_text(event, group, self._do_status(group), v2_source)
         except Exception as e:
             logger.error(f"AI查询状态失败: {e}")
-            await self._send_group_text(event, group, "❌ 查询失败，请重试")
+            await self._send_group_text(event, group, "❌ 查询失败，请重试", v2_source)
 
     async def terminate(self):
         """取消本次加载的任务并清理游戏状态。"""

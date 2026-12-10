@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.qq_v2_fixture import V2_NAME, v2_source_path
+
 
 def copy_plugin(source, destination, *patterns):
     for pattern in ("main.py", "metadata.yaml", "_conf_schema.json", *patterns):
@@ -18,23 +20,18 @@ def copy_plugin(source, destination, *patterns):
 
 
 @pytest.mark.parametrize(
-    "case", ["ws-buttons", "ws-reject-load", "ws-reject-reply", "webhook-text"]
+    "case",
+    [
+        "ws-buttons",
+        "ws-reject-load",
+        "ws-reject-reply",
+        "ws-no-interaction",
+        "webhook-text",
+    ],
 )
 def test_v2_group_game(tmp_path, case):
     repo = Path(__file__).resolve().parents[1]
-    v2_name = "astrbot_plugin_qq_official_v2adapter"
-    configured = os.environ.get("QQ_V2_SOURCE")
-    v2 = Path(configured) if configured is not None else repo.parent / v2_name
-    in_ci = any(
-        os.getenv(flag, "").lower() in ("true", "1")
-        for flag in ("CI", "GITHUB_ACTIONS")
-    )
-    if configured is None and not in_ci and not v2.exists():
-        pytest.skip(f"请设置 QQ_V2_SOURCE 或将 {v2_name} 检出到插件同级目录")
-    required = ("main.py", "v2/adapter.py")
-    if configured == "" or not all((v2 / name).is_file() for name in required):
-        origin = "QQ_V2_SOURCE" if configured is not None else "同级检出"
-        pytest.fail(f"{origin} 未指向完整的 QQ V2 适配器源码：{v2}", pytrace=False)
+    v2 = v2_source_path()
 
     data = tmp_path / "data"
     for directory in ("config", "temp", "plugins", "plugin_data"):
@@ -53,9 +50,10 @@ def test_v2_group_game(tmp_path, case):
     )
     copy_plugin(
         v2,
-        plugins / v2_name,
+        plugins / V2_NAME,
         "api.py",
         "v2/**/*.py",
+        "contract/**/*.pyi",
         "requirements.txt",
         "assets/qq.png",
         "pages/control/index.html",

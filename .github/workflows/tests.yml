@@ -50,7 +50,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Astrhub/astrbot_plugin_qq_official_v2adapter
-          ref: 37757fcfcb72ea2aeff6677e9e62ca8e18c2a1f0
+          ref: f29788ab3ef7c53c3558f33ecbcf0713755b97d8
           path: astrbot_plugin_qq_official_v2adapter
 
       - name: 安装 Python
