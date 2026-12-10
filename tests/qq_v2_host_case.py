@@ -31,6 +31,8 @@ class QQPeer:
         self.calls = defaultdict(list)
         self.reject_keyboard = False
         self.last_message_id = None
+        self.mute_received_at = None
+        self.identify_intents = None
         self.connected = asyncio.get_running_loop().create_future()
         app = web.Application()
         app.router.add_get("/ws", self.gateway)
@@ -41,7 +43,9 @@ class QQPeer:
         ws = web.WebSocketResponse()
         await ws.prepare(request)
         await ws.send_json({"op": 10, "d": {"heartbeat_interval": 60000}})
-        assert (await ws.receive_json())["op"] == 2
+        identify = await ws.receive_json()
+        assert identify["op"] == 2
+        self.identify_intents = identify["d"]["intents"]
         ready = {"session_id": "local", "user": {"id": APP_ID}}
         await ws.send_json({"op": 0, "s": 1, "t": "READY", "d": ready})
         self.connected.set_result(ws)
@@ -52,15 +56,17 @@ class QQPeer:
 
     async def openapi(self, request):
         route = request.method, request.path
+        if route == ("POST", MUTE):
+            self.mute_received_at = datetime.now(UTC)
         if route == ("POST", "/app/getAppAccessToken"):
             return web.json_response(
                 {"access_token": "local-token", "expires_in": 3600}
             )
-        assert request.headers["Authorization"] == "QQBot local-token"
-        assert request.headers["X-Union-Appid"] == APP_ID
         body = await request.json() if request.can_read_body else None
         calls = self.calls[route]
         calls.append(body)
+        assert request.headers["Authorization"] == "QQBot local-token"
+        assert request.headers["X-Union-Appid"] == APP_ID
         if route == ("GET", "/gateway/bot"):
             gateway = str(self.server.make_url("/ws").with_scheme("ws"))
             limits = dict(total=10, remaining=10, reset_after=60000, max_concurrency=1)
@@ -74,7 +80,9 @@ class QQPeer:
                 )
             self.last_message_id = f"sent-{len(calls)}"
             return web.json_response({"id": self.last_message_id})
-        if route in (("PUT", "/interactions/click"), ("POST", MUTE)):
+        if route == ("POST", MUTE):
+            return web.Response(status=204)
+        if route in (("PUT", "/interactions/click"), ("PUT", "/interactions/second")):
             return web.json_response({})
         raise web.HTTPNotFound(text=f"未配置的 QQ 请求：{route}")
 
@@ -126,15 +134,25 @@ async def webhook_ingress(host, adapter, config):
     return post
 
 
-async def process(host, dispatch, seq, kind, data):
+async def receive(host, dispatch, seq, kind, data):
     data["timestamp"] = datetime.now(UTC).isoformat()
     await dispatch({"op": 0, "s": seq, "id": f"gateway-{seq}", "t": kind, "d": data})
     event = await asyncio.wait_for(host.event_queue.get(), 5)
     assert event.get_group_id() == GROUP
+    assert event.message_obj.raw_message["id"] == f"gateway-{seq}"
+    return event
+
+
+async def execute(host, event):
     config_id = host.astrbot_config_mgr.get_conf_info(event.unified_msg_origin)["id"]
     await asyncio.wait_for(
         host.pipeline_scheduler_mapping[config_id].execute(event), 10
     )
+
+
+async def process(host, dispatch, seq, kind, data):
+    event = await receive(host, dispatch, seq, kind, data)
+    await execute(host, event)
     return event
 
 
@@ -147,12 +165,14 @@ def group_command(message_id, text, member):
     }
 
 
-def assert_one_mute(peer, before):
+def assert_one_mute(peer, actor=ACTOR):
     (restriction,) = peer.calls["POST", MUTE]
     (member,) = restriction["members"]
-    assert (member["op"], member["member_openid"]) == ("add", ACTOR)
-    expiry = datetime.fromisoformat(member["mute_expire_at"]).timestamp()
-    assert before + 29 <= expiry <= time.time() + 30
+    assert (member["op"], member["member_openid"]) == ("add", actor)
+    expiry = datetime.fromisoformat(member["mute_expire_at"])
+    assert expiry.utcoffset() is not None
+    remaining = (expiry - peer.mute_received_at).total_seconds()
+    assert 28 <= remaining <= 31, (expiry, peer.mute_received_at, remaining)
 
 
 def plain_text(body):
@@ -170,6 +190,60 @@ def result_text(attempts, *, rejected):
         (panel,) = attempts
     assert panel["msg_type"] == 2 and panel["keyboard"]["content"]["rows"], panel
     return panel["markdown"]["content"]
+
+
+async def check_webhook_reloads(host, peer, dispatch, event):
+    """平台或服务重载后，旧事件的延迟加入不能结算仍在进行的游戏。"""
+    from data.plugins.astrbot_plugin_rg2.tools.revolver_game_tool import (
+        RevolverGameTool,
+    )
+
+    ctx = host.star_context
+    plugin = ctx.get_registered_star("astrbot_plugin_rg2").star_cls
+    provider = "astrbot_plugin_qq_official_v2adapter"
+    tool = RevolverGameTool(plugin)
+    platform_id = event.get_platform_id()
+    outbox = peer.calls["POST", MESSAGES]
+    for seq, reload_service in ((3, False), (4, True)):
+        assert (await tool.run(event, "join")).startswith("TRIGGER_QUEUED:")
+        (trigger,) = plugin.ai_trigger_queue
+        old = event.get_extra("qq_v2_ref")
+        native = await ctx.service.require(
+            f"astrhub/{provider}", "qq-native", timeout=0
+        )
+        assert (await native.get_status(old))["generation"] == old["generation"]
+        if reload_service:
+            ok, detail = await host.plugin_manager.reload(provider)
+            assert ok, detail
+        else:
+            (saved,) = (
+                p for p in ctx.get_config()["platform"] if p["id"] == platform_id
+            )
+            await host.platform_manager.reload(saved)
+        adapter = ctx.get_platform_inst(platform_id)
+        await asyncio.wait_for(adapter.ready.wait(), 5)
+        assert adapter.identity.generation != old["generation"]
+        current = await ctx.service.require(
+            f"astrhub/{provider}", "qq-native", timeout=0
+        )
+        assert (current is not native) == reload_service
+
+        before = len(outbox)
+        await plugin._execute_ai_trigger(trigger)
+        assert (
+            await plugin._ban_user(event, event.get_sender_id(), is_bannable=True) == 0
+        )
+        assert plugin._last_ban_error == "no_source"
+        assert not plugin.ai_trigger_queue and not peer.calls["POST", MUTE]
+        assert len(outbox) == before
+        assert [game["shot_count"] for game in plugin.group_games.values()] == [0]
+        command = group_command(f"status-{seq}", "/左轮 状态", ACTOR)
+        event = await process(host, dispatch, seq, "GROUP_AT_MESSAGE_CREATE", command)
+        ref = event.get_extra("qq_v2_ref")
+        status = await current.get_status(ref)
+        assert status["generation"] == adapter.identity.generation
+        (reply,) = outbox[before:]
+        assert reply["msg_id"] == command["id"] and "当前弹膛" in plain_text(reply)
 
 
 async def exercise(host, peer, config, case):
@@ -207,21 +281,30 @@ async def exercise(host, peer, config, case):
         dispatch = await webhook_ingress(host, adapter, config)
     else:
         dispatch = (await asyncio.wait_for(peer.connected, 5)).send_json
+        assert bool(peer.identify_intents & (1 << 26)) == (case != "ws-no-interaction")
 
     outbox = peer.calls["POST", MESSAGES]
     peer.reject_keyboard = case == "ws-reject-load"
     command = group_command("load", "/装填", "starter-openid")
-    await process(host, dispatch, 2, "GROUP_AT_MESSAGE_CREATE", command)
+    opening = await process(host, dispatch, 2, "GROUP_AT_MESSAGE_CREATE", command)
     assert all(body.get("msg_id") == "load" for body in outbox), outbox
     assert not peer.calls["POST", MUTE]
-    if case == "webhook-text":
+    if case in ("ws-no-interaction", "webhook-text"):
         (plain,) = outbox
         assert "1 弹膛" in plain_text(plain)
-        before = time.time()
+        if case == "webhook-text":
+            await check_webhook_reloads(host, peer, dispatch, opening)
+        else:
+            status = group_command("status", "/左轮 状态", ACTOR)
+            await process(host, dispatch, 3, "GROUP_AT_MESSAGE_CREATE", status)
+            (reply,) = outbox[1:]
+            assert reply["msg_id"] == "status" and "当前弹膛" in plain_text(reply)
+        before = len(outbox)
         shot = group_command("shoot", "/开枪", ACTOR)
-        await process(host, dispatch, 3, "GROUP_AT_MESSAGE_CREATE", shot)
-        assert_one_mute(peer, before)
-        replies = outbox[1:]
+        await process(host, dispatch, 5, "GROUP_AT_MESSAGE_CREATE", shot)
+        assert_one_mute(peer)
+        replies = outbox[before:]
+        assert len(replies) == 2, replies
         assert all(
             body.get("msg_id") == "shoot" and "event_id" not in body for body in replies
         )
@@ -244,11 +327,20 @@ async def exercise(host, peer, config, case):
         _, opening = decode_button_callback(token)
         _, after = decode_button_callback(shot["action"]["data"])
         assert after == opening and after["group_id"] == GROUP and after["turn"] == 0
+        before = len(outbox)
+        command = group_command("disabled", "/开枪", ACTOR)
+        await process(host, dispatch, 4, "GROUP_AT_MESSAGE_CREATE", command)
+        replies = outbox[before:]
+        assert len(replies) == 2, replies
+        assert all(body["msg_id"] == "disabled" for body in replies)
+        texts = [plain_text(body) for body in replies]
+        assert sum("没有启用群管理写入" in text for text in texts) == 1, texts
+        assert not any("禁言 30秒" in text for text in texts)
+        assert not peer.calls["POST", MUTE]
         return
 
     panel_id = peer.last_message_id
     peer.reject_keyboard = case == "ws-reject-reply"
-    before = time.time()
     resolved = {"button_id": shoot["id"], "button_data": token, "message_id": panel_id}
     payload = {
         "id": "click",
@@ -259,18 +351,33 @@ async def exercise(host, peer, config, case):
         "group_member_openid": ACTOR,
         "data": {"type": 11, "resolved": resolved},
     }
-    click = await process(host, dispatch, 3, "INTERACTION_CREATE", payload)
-    assert isinstance(click, PortableButtonEvent) and click.button_admitted
-    interaction = click.get_button_interaction()
-    assert (interaction.action_id, interaction.callback_data) == (shoot["id"], token)
-    assert interaction.source_message_id == panel_id
-    assert peer.calls["PUT", "/interactions/click"] == [{"code": 0}]
-    assert_one_mute(peer, before)
+    click = await receive(host, dispatch, 3, "INTERACTION_CREATE", payload)
+    clicks = [click]
+    actors = {"gateway-3": ACTOR}
+    if case == "ws-buttons":
+        second = {**payload, "id": "second", "group_member_openid": "other-clicker"}
+        clicks.append(await receive(host, dispatch, 4, "INTERACTION_CREATE", second))
+        actors["gateway-4"] = second["group_member_openid"]
+    await asyncio.gather(*(execute(host, event) for event in clicks))
+    for event in clicks:
+        assert isinstance(event, PortableButtonEvent) and event.button_admitted
+        interaction = event.get_button_interaction()
+        assert (interaction.action_id, interaction.callback_data) == (
+            shoot["id"],
+            token,
+        )
+        assert interaction.source_message_id == panel_id
+        assert peer.calls["PUT", f"/interactions/{interaction.interaction_id}"] == [
+            {"code": 0}
+        ]
     replies = outbox[1:]
-    assert all(
-        body.get("event_id") == "gateway-3" and "msg_id" not in body for body in replies
-    ), replies
     assert "禁言 30秒" in result_text(replies, rejected=peer.reject_keyboard)
+    winning_event = replies[0]["event_id"]
+    assert all(
+        body.get("event_id") == winning_event and "msg_id" not in body
+        for body in replies
+    )
+    assert_one_mute(peer, actors[winning_event])
 
 
 async def run(case):
@@ -290,6 +397,7 @@ async def run(case):
         else "qq_official_v2",
         "webhook_uuid": str(uuid4()),
         "reply_markdown": case != "ws-buttons",
+        "intent_interaction": case != "ws-no-interaction",
     }
     astrbot_config.update(platform=[config], disable_metrics=True, t2i=False)
     astrbot_config["provider_settings"]["enable"] = False
@@ -301,6 +409,18 @@ async def run(case):
             await host.initialize()
             try:
                 await exercise(host, peer, config, case)
+                writes = {
+                    route
+                    for route, bodies in peer.calls.items()
+                    if route[0] != "GET" and bodies
+                }
+                assert writes <= {
+                    ("POST", MESSAGES),
+                    ("POST", MUTE),
+                    ("PUT", "/interactions/click"),
+                    ("PUT", "/interactions/second"),
+                }, writes
+                assert not peer.calls["GET", MUTE]
             finally:
                 await host.stop()
                 await db_helper.engine.dispose()
