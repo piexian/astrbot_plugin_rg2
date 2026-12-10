@@ -9,18 +9,30 @@ from pathlib import Path
 import pytest
 
 
-@pytest.mark.parametrize("adapter", ["qq_official", "qq_official_webhook"])
+@pytest.mark.parametrize("adapter", ["qq_official", "qq_official_webhook", "napcat"])
 def test_group_game_through_host(tmp_path, adapter):
+    run_host(tmp_path, adapter)
+
+
+def run_host(tmp_path, case):
     repo = Path(__file__).resolve().parents[1]
-    provider_name = "astrbot_plugin_qqoffice_expand"
-    provider = Path(os.environ.get("QQOFFICE_SOURCE", repo.parent / provider_name))
-    if not provider.exists():
-        pytest.skip("设置 QQOFFICE_SOURCE 或将 QQ 扩展源码放在插件同级目录")
+    plugins = {"astrbot_plugin_rg2": repo}
+    if case != "napcat":
+        provider_name = "astrbot_plugin_qqoffice_expand"
+        provider = Path(os.environ.get("QQOFFICE_SOURCE", repo.parent / provider_name))
+        if not provider.is_dir() and not (
+            os.environ.get("CI") or os.environ.get("QQOFFICE_SOURCE")
+        ):
+            pytest.skip("设置 QQOFFICE_SOURCE 或将 QQ 扩展源码放在插件同级目录")
+        assert (provider / "office_protocol.py").is_file(), (
+            f"需要 1.0 版本的 QQ 扩展源码：{provider}"
+        )
+        plugins[provider_name] = provider
 
     data = tmp_path / "data"
     for name in ("config", "temp", "plugins", "plugin_data"):
         (data / name).mkdir(parents=True)
-    for name, source in (("astrbot_plugin_rg2", repo), (provider_name, provider)):
+    for name, source in plugins.items():
         shutil.copytree(
             source,
             data / "plugins" / name,
@@ -36,7 +48,7 @@ def test_group_game_through_host(tmp_path, adapter):
             sys.executable,
             "-B",
             str(Path(__file__).with_name("qq_host_case.py")),
-            adapter,
+            case,
         ],
         cwd=tmp_path,
         env={
