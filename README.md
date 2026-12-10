@@ -2,7 +2,7 @@
 
 在群里发 `/装填` 开一局，谁想试试就发 `/开枪`。遇到空膛就躲过一回；普通群员中弹后会被禁言，时长由机器人随机决定，默认是 1～5 分钟。群主和群管理员不会被禁言。
 
-插件版本：**1.4.0**。需要 AstrBot 4.30.0 或更高版本，以及 Python 3.12 或更高版本。
+插件版本：**1.4.0**。需要 AstrBot 4.30.4 或更高版本，以及 Python 3.12 或更高版本。
 
 ## 安装
 
@@ -13,7 +13,7 @@
 
 安装后，在「已安装」里确认插件已经启用。再按群里用的机器人做设置：
 
-- **AstrBot 内置的 QQ 官方机器人**：请安装并启用 [QQ 官方机器人扩展](https://github.com/piexian/astrbot_plugin_qqoffice_expand)。无论使用按钮还是文字，群禁言和超时提醒都由扩展处理。
+- **AstrBot 内置的 QQ 官方机器人**：请安装并启用 [QQ 官方机器人扩展](https://github.com/piexian/astrbot_plugin_qqoffice_expand) 1.x。无论使用按钮还是文字，群禁言和超时提醒都由扩展处理。
 - **[独立 QQ 官方 V2 适配器](https://github.com/Astrhub/astrbot_plugin_qq_official_v2adapter)**：禁言用适配器自带的群管理功能，不需要另装上面的扩展。要执行禁言，适配器必须允许群管理写入。
 - **NapCat（OneBot v11）**：直接用文字指令，不用装 QQ 官方机器人扩展。
 
@@ -79,6 +79,6 @@
 
 ## 更新、反馈与致谢
 
-[查看更新日志](./CHANGELOG.md) · [反馈问题](https://github.com/piexian/astrbot_plugin_rg2/issues)。其他插件需要查询游戏插件的运行状态时，可以看[状态查询接口](./public_api.py)。
+[查看更新日志](./CHANGELOG.md) · [反馈问题](https://github.com/piexian/astrbot_plugin_rg2/issues)。其他插件可以通过 AstrBot 原生服务 `piexian/astrbot_plugin_rg2` 的 [`rg2-status`](./docs/plugin-service.md) 查询运行状态。
 
 本插件基于 [zgojin 的原作 astrbot_plugin_rg](https://github.com/zgojin/astrbot_plugin_rg) 修改。感谢 zgojin 分享原作。
