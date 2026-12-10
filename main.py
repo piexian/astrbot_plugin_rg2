@@ -39,7 +39,7 @@ from .core.qqoffice import (
 from .service_protocol import RG2Status, RG2StatusProtocol
 from .text_manager import TextManager
 
-_FALLBACK_VERSION = "1.4.0"
+_FALLBACK_VERSION = "1.5.0"
 
 
 @dataclass
