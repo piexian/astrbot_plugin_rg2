@@ -14,7 +14,7 @@
 安装后，在「已安装」里确认插件已经启用。再按群里用的机器人做设置：
 
 - **AstrBot 内置的 QQ 官方机器人**：请安装并启用 [QQ 官方机器人扩展](https://github.com/piexian/astrbot_plugin_qqoffice_expand) 1.x。无论使用按钮还是文字，群禁言和超时提醒都由扩展处理。
-- **[独立 QQ 官方 V2 适配器](https://github.com/Astrhub/astrbot_plugin_qq_official_v2adapter)**：禁言用适配器自带的群管理功能，不需要另装上面的扩展。要执行禁言，适配器必须允许群管理写入。
+- **[独立 QQ 官方 V2 适配器](https://github.com/Astrhub/astrbot_plugin_qq_official_v2adapter)**：请安装或升级到 1.x，不需要另装 QQ 官方机器人扩展。要让机器人禁言群员，请在 V2 控制台的「实例运行策略」里开启「允许管理与撤回写操作」。
 - **NapCat（OneBot v11）**：直接用文字指令，不用装 QQ 官方机器人扩展。
 
 请在群里玩，QQ 私聊和频道不能开局。要禁言普通群员，机器人必须是本群管理员；QQ 官方机器人还需要[群成员禁言权限](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_restrict_chat_setting.post.html)。
